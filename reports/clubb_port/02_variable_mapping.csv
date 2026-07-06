@@ -1,0 +1,40 @@
+physical_concept,wrf_4_8_variable,old_wrf_clubb_variable,cam_reference,clubb_api_argument,units,dimensions,vertical_grid,intent,restart_required,diagnostic_only,v1_decision,notes
+u wind,u_phy,um,state%u/UM,um;um_ref,m s-1,ims:ime/kms:kme/jms:jme,zt,input/inout,yes,no,required,Updated CLUBB mean is differenced to RUBLTEN
+v wind,v_phy,vm,state%v/VM,vm;vm_ref,m s-1,ims:ime/kms:kme/jms:jme,zt,input/inout,yes,no,required,Updated CLUBB mean is differenced to RVBLTEN
+liquid-water potential temperature,th_phy,thlm,state energy/THLM,thlm;thlm_ref,K,ims:ime/kms:kme/jms:jme,zt,input/inout,yes,no,required,Convert WRF theta/qc to theta-l basis
+total water,qv_curr+qc_curr,rtm,state q/RTM,rtm;rtm_ref,kg kg-1,ims:ime/kms:kme/jms:jme,zt,input/inout,yes,no,required,Convert back to qv and qc tendencies
+cloud water,qc_curr,rcm_CLUBB,state qcl/RCM,rcm;rcm_in_layer,kg kg-1,ims:ime/kms:kme/jms:jme,zt,input/output,yes,no,required_if_qc,Use flag_qc path
+cloud fraction,none native,cf_CLUBB,CLOUD_FRAC,cloud_frac;cloud_cover,1,ims:ime/kms:kme/jms:jme,zt,output,maybe,yes,required_diagnostic,Needed for diagnostics and optional radiation handoff
+pressure,p_phy;p_sfc,p_in_Pa;psfc,state pressure,p_in_Pa;psfc,Pa,3D plus 2D,zt/surface,input,no,no,required,Surface pressure passed separately
+exner,pi_phy,exner,CAM exner prep,exner,1,ims:ime/kms:kme/jms:jme,zt,input,no,no,required,Used in tendency conversion
+density,rho,rho;rho_zm,CAM density prep,rho;rho_zm,kg m-3,zt/zm,zt/zm,input,no,no,required,Need zt and zm density
+surface heat flux,hfx,wpthlp_sfc,CAM surface flux prep,wpthlp_sfc,m s-1 K,2D,surface,input,no,no,required,Convert W m-2 to kinematic theta-l flux
+surface moisture flux,qfx,wprtp_sfc,CAM surface flux prep,wprtp_sfc,m s-1 kg kg-1,2D,surface,input,no,no,required,Convert WRF moisture flux by density
+surface stress,ust,upwp_sfc;vpwp_sfc,CAM surface stress prep,upwp_sfc;vpwp_sfc,m2 s-2,2D,surface,input,no,no,required,Uses wind direction and ust
+grid heights,z_at_w;z;ph_2;phb,momentum_heights;thermodynamic_heights,CAM setup_grid_api,gr;deltaz;m heights,m,vertical arrays,zt/zm,input,maybe,no,required,Refresh per column/timestep if geometry varies
+vertical motion,w;w_2,wm_zm;wm_zt,CAM wm arrays,wm_zm;wm_zt,m s-1,vertical,zt/zm,input,no,no,required,SCM forcing can override/default
+coriolis,derived f fields,fcor;fcor_y,CAM dynamics state,fcor;fcor_y,s-1,column,column,input,no,no,required,Map from WRF latitude/map factors
+heat tendency,RTHBLTEN,RTHBLTEN,ptend heat,none direct,K s-1,3D,zt,output,no,no,required,Computed by differencing CLUBB thlm plus condensate term
+water vapor tendency,RQVBLTEN,RQVBLTEN,ptend q,none direct,kg kg-1 s-1,3D,zt,output,no,no,required,Computed by differencing rtm minus cloud tendency
+cloud water tendency,RQCBLTEN,RQCBLTEN,ptend qcl,none direct,kg kg-1 s-1,3D,zt,output,no,no,required_if_qc,Computed from rcm or rcm_in_layer
+u tendency,RUBLTEN,RUBLTEN,ptend u,none direct,m s-2,3D,zt,output,no,no,required,Computed by differencing um
+v tendency,RVBLTEN,RVBLTEN,ptend v,none direct,m s-2,3D,zt,output,no,no,required,Computed by differencing vm
+theta-l flux,none,wpthlp_sgs,WPTHLP_nadv,wpthlp,m s-1 K,3D,zm,inout,yes,no,required,Core CLUBB moment
+total water flux,none,wprtp_sgs,WPRTP_nadv,wprtp,m s-1 kg kg-1,3D,zm,inout,yes,no,required,Core CLUBB moment
+w variance,none,wp2_sgs,WP2_nadv,wp2,m2 s-2,3D,zm,inout,yes,no,required,Core CLUBB moment
+w third moment,none,wp3_sgs,WP3_nadv,wp3,m3 s-3,3D,zt,inout,yes,no,required,Core CLUBB moment
+rt variance,none,rtp2_sgs,RTP2_nadv,rtp2,kg2 kg-2,3D,zm,inout,yes,no,required,Core CLUBB moment
+theta-l variance,none,thlp2_sgs,THLP2_nadv,thlp2,K2,3D,zm,inout,yes,no,required,Core CLUBB moment
+rt theta-l covariance,none,rtpthlp_sgs,RTPTHLP_nadv,rtpthlp,kg kg-1 K,3D,zm,inout,yes,no,required,Core CLUBB moment
+u variance,none,up2_sgs,UP2_nadv,up2,m2 s-2,3D,zm,inout,yes,no,required,Core CLUBB moment
+v variance,none,vp2_sgs,VP2_nadv,vp2,m2 s-2,3D,zm,inout,yes,no,required,Core CLUBB moment
+u-w covariance,none,upwp_sgs,UPWP,upwp,m2 s-2,3D,zm,inout,yes,no,required,Core CLUBB moment
+v-w covariance,none,vpwp_sgs,VPWP,vpwp,m2 s-2,3D,zm,inout,yes,no,required,Core CLUBB moment
+virtual theta flux,none,wpthvp_sgs,WPTHVP,wpthvp,m s-1 K,3D,zm,output,maybe,yes,diagnostic,Useful for diagnostics/PBL height checks
+cloud water flux,none,wprcp_sgs,none/wprcp,wprcp,m s-1 kg kg-1,3D,zm,output,no,yes,diagnostic,Not required for host tendency path
+higher-order moments,none,wp2rtp_sgs and related,CAM WP2RTP/WP4/etc,wp2rtp;wp4;etc,various,3D,zt/zm,output/inout,maybe,yes,defer_api_dependent,Verify persistence need in chosen core
+PDF parameters,none,pdf_params_CLUBB,CAM pdf pbuf,pdf_params,various,4D,zt,inout,maybe,no,defer_api_dependent,May be restart state for exact continuity
+PDF parameters momentum,none,pdf_params_zm_CLUBB,CAM pdf_zm pbuf,pdf_params_zm,various,4D,zm,inout,maybe,no,defer_api_dependent,May be restart state for exact continuity
+SILHS subcolumns,none,th_lh/qv_lh/etc,CAM SILHS extras,SILHS API,various,4D,subcolumns,output,yes,yes,drop,Out of v1
+MYNN TKE analog,qke,none,MYNN qke,not CLUBB,J kg-1 or m2 s-2,3D,mass,inout,yes,no,comparison_only,Use MYNN as baseline not interface dependency
+MYNN cloud analog,cldfra_bl;qc_bl;qi_bl,none,MYNN cloud outputs,not CLUBB,various,3D,mass,output,maybe,yes,comparison_only,Useful for CLUBB sanity plots

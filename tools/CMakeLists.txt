@@ -159,6 +159,9 @@ add_custom_command(
                       ${CMAKE_COMMAND} -E compare_files ${CMAKE_BINARY_DIR}/inc/nl_config.inc ${CMAKE_BINARY_DIR}/inc/nl_config.inc
                     DEPENDS
                       ${FOLDER_COMPILE_TARGET}
+                      ${REGISTRY_FILE}
+                      ${PROJECT_SOURCE_DIR}/Registry/registry.em_shared_collection
+                      ${PROJECT_SOURCE_DIR}/Registry/Registry.EM_COMMON
                     )
 
 
@@ -188,4 +191,3 @@ target_sources(
                   ${dealloc_source}
                   ${allocs_source}
                 )
-

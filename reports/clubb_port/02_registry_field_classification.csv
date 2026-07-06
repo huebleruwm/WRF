@@ -1,0 +1,79 @@
+field,old_registry_group,category,v1_decision,restart_recommendation,history_recommendation,notes
+wpthlp_sgs,state,core_moment,required,restart,no_by_default,CLUBB theta-l flux
+wprtp_sgs,state,core_moment,required,restart,no_by_default,CLUBB total water flux
+wp2_sgs,state,core_moment,required,restart,no_by_default,vertical velocity variance
+wp3_sgs,state,core_moment,required,restart,no_by_default,vertical velocity third moment
+rtp2_sgs,state,core_moment,required,restart,no_by_default,total water variance
+thlp2_sgs,state,core_moment,required,restart,no_by_default,theta-l variance
+rtpthlp_sgs,state,core_moment,required,restart,no_by_default,rt/theta-l covariance
+up2_sgs,state,core_moment,required,restart,no_by_default,u variance
+vp2_sgs,state,core_moment,required,restart,no_by_default,v variance
+upwp_sgs,state,core_moment,required,restart,no_by_default,u-w covariance
+vpwp_sgs,state,core_moment,required,restart,no_by_default,v-w covariance
+rcm_CLUBB,state,cloud_state,required,restart,optional,mean cloud water
+cf_CLUBB,state,cloud_state,required,restart,optional,grid-box cloud fraction
+thlprcp_CLUBB,state,development,drop,no,no,old BAS/development covariance
+th_rad_CLUBB,state,testcase,drop,no,no,old test-case radiation tendency
+wpthvp_sgs,state,diagnostic,diagnostic,maybe,optional,virtual potential temperature flux
+wp2thvp_sgs,state,diagnostic,diagnostic,maybe,optional,wp2 theta-v diagnostic
+rtpthvp_sgs,state,diagnostic,diagnostic,maybe,optional,rt theta-v covariance
+thlpthvp_sgs,state,diagnostic,diagnostic,maybe,optional,theta-l theta-v covariance
+wp2rtp_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,API output/inout; promote if needed
+wp2thlp_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,API output/inout; promote if needed
+uprcp_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,cloud-water momentum covariance
+vprcp_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,cloud-water momentum covariance
+wp4_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,fourth moment
+wpup2_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,higher-order moment
+wpvp2_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,higher-order moment
+wp2up2_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,higher-order moment
+wp2vp2_sgs,state,higher_order,defer_api_dependent,maybe,no_by_default,higher-order moment
+rc_coef_CLUBB,state,higher_order,defer_api_dependent,maybe,no_by_default,precip/cloud coefficient
+ice_supersat_frac_CLUBB,state,cloud_diagnostic,defer_api_dependent,maybe,optional,ice supersaturation fraction
+pdf_params_CLUBB:all_fields,pdf_params_CLUBB,pdf_state,defer_api_dependent,maybe,no_by_default,46 thermodynamic-level PDF fields
+pdf_params_zm_CLUBB:all_fields,pdf_params_zm_CLUBB,pdf_state,defer_api_dependent,maybe,no_by_default,46 momentum-level PDF fields
+wprcp_sgs,state,diagnostic,diagnostic,no,optional,cloud water flux
+cldcov_CLUBB,state,radiation_handoff,defer,no,optional,cloud cover for radiation
+rcm_lyr_CLUBB,state,radiation_handoff,defer,no,optional,in-cloud/layer condensate for radiation
+wpthp_sgs,state,diagnostic,diagnostic,no,optional,theta flux diagnostic
+th_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn theta
+w_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn vertical velocity
+qv_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn vapor
+qc_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn cloud water
+qr_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn rain
+qi_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn ice
+qs_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn snow
+qg_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn graupel
+qndrop_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn cloud droplet number
+qnr_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn rain number
+qni_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn ice number
+qns_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn snow number
+qng_lh,silhs_state,silhs,drop,no,no,SILHS subcolumn graupel number
+weights_lh,silhs_state,silhs,drop,no,no,SILHS sample weights
+th_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics theta tendency estimate
+qv_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics vapor tendency estimate
+qc_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics cloud tendency estimate
+qr_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics rain tendency estimate
+qi_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics ice tendency estimate
+qs_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics snow tendency estimate
+qg_lh_mc,silhs_state,silhs,drop,no,no,SILHS microphysics graupel tendency estimate
+qndrop_lh_mc,silhs_state,silhs,drop,no,no,SILHS number tendency estimate
+qnr_lh_mc,silhs_state,silhs,drop,no,no,SILHS number tendency estimate
+qni_lh_mc,silhs_state,silhs,drop,no,no,SILHS number tendency estimate
+qns_lh_mc,silhs_state,silhs,drop,no,no,SILHS number tendency estimate
+qng_lh_mc,silhs_state,silhs,drop,no,no,SILHS number tendency estimate
+lh_seed,silhs_state,silhs,drop,no,no,SILHS random seed
+lh_seed_len,silhs_state,silhs,drop,no,no,SILHS random seed length
+clubb_debug_level,rconfig,namelist,required,not_state,not_history,debug level 0-2
+clubb_i_sample_col,rconfig,clubbstats,drop,not_state,not_history,stats output column
+clubb_j_sample_col,rconfig,clubbstats,drop,not_state,not_history,stats output column
+ncm_initial,rconfig,microphysics_or_cloud,drop_or_defer,not_state,not_history,old Morrison/cloud-number hook
+l_use_cldcov_rcm_lyr,rconfig,radiation_handoff,defer,not_state,not_history,only needed if radiation coupling is enabled
+l_use_precip_frac,rconfig,development,drop,not_state,not_history,not needed for v1
+l_use_hf_driver,rconfig,development,drop,not_state,not_history,not needed for v1
+l_const_Nc_in_cloud,rconfig,development,drop,not_state,not_history,not needed for v1
+lh_microphys_calls,rconfig,silhs,drop,not_state,not_history,SILHS only
+lh_microphys_type,rconfig,silhs,drop,not_state,not_history,SILHS only
+passiveqvqc,package,testcase,drop,not_state,not_history,old mp_physics test package
+clubbscheme,package,pbl_selector,required,not_state,not_history,use bl_pbl_physics==25
+silhs_active,package,silhs,drop,not_state,not_history,SILHS only
+silhs_noninter,package,silhs,drop,not_state,not_history,SILHS only

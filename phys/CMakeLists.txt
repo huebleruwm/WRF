@@ -460,3 +460,5 @@ if ( ${ENABLE_CFBM} )
   set( OPENMP ${USE_OPENMP} )
   add_subdirectory( fire_behavior )
 endif()
+
+add_subdirectory( clubb )

@@ -1,0 +1,6493 @@
+!-----------------------------------------------------------------------
+! $Id$
+!===============================================================================
+module advance_xm_wpxp_module
+
+  ! Description:
+  ! Contains the CLUBB advance_xm_wpxp_module scheme.
+
+  ! References:
+  ! None
+  !-----------------------------------------------------------------------
+
+  use stats_netcdf, only: &
+      stats_type, &
+      stats_update, &
+      stats_begin_budget, &
+      stats_update_budget, &
+      stats_finalize_budget, &
+      var_on_stats_list
+
+  implicit none
+
+  private ! Default scope
+
+  public  :: advance_xm_wpxp
+
+  private :: xm_wpxp_lhs, &
+             xm_wpxp_rhs, &
+             xm_wpxp_solve, &
+             xm_wpxp_clipping_and_stats, &
+             xm_term_ta_lhs, &
+             wpxp_term_tp_lhs, &
+             wpxp_terms_ac_pr2_lhs, &
+             wpxp_term_pr1_lhs, &
+             wpxp_terms_bp_pr3_rhs, &
+             xm_correction_wpxp_cl, &
+             damp_coefficient, &
+             diagnose_upxp, &
+             error_prints_xm_wpxp
+
+  ! Parameter Constants
+  integer, parameter, private :: &
+    nsub = 2, & ! Number of subdiagonals in the LHS matrix
+    nsup = 2, & ! Number of superdiagonals in the LHS matrix
+    xm_wpxp_thlm = 1,   & ! Named constant for thlm and wpthlp solving
+    xm_wpxp_rtm = 2,    & ! Named constant for rtm and wprtp solving
+    xm_wpxp_scalar = 3, & ! Named constant for sclrm and wpsclrp solving
+    xm_wpxp_um = 4,     & ! Named constant for optional um and upwp solving
+    xm_wpxp_vm = 5        ! Named constant for optional vm and vpwp solving
+
+  integer, parameter :: &
+    ndiags2 = 2,  &
+    ndiags3 = 3,  &
+    ndiags5 = 5
+
+  contains
+
+  !=============================================================================
+  subroutine advance_xm_wpxp( nzm, nzt, ngrdcol, sclr_dim, sclr_tol, gr, dt, &
+                              sigma_sqd_w, wm_zm, wm_zt, wp2, Lscale_zm, &
+                              wp3, Kh_zt, Kh_zm, &
+                              stability_correction, &
+                              invrs_tau_C6_zm, tau_max_zm, wp2rtp, rtpthvp, &
+                              rtm_forcing, wprtp_forcing, rtm_ref, wp2thlp, &
+                              thlpthvp, thlm_forcing, wpthlp_forcing, thlm_ref, &
+                              rho_ds_zm, rho_ds_zt, invrs_rho_ds_zm, &
+                              invrs_rho_ds_zt, thv_ds_zm, rtp2, thlp2, &
+                              w_1_zm, w_2_zm, varnce_w_1_zm, varnce_w_2_zm, &
+                              mixt_frac_zm, l_implemented, em, wp2sclrp, &
+                              sclrpthvp, sclrm_forcing, sclrp2, Cx_fnc_Richardson, &
+                              pdf_implicit_coefs_terms, &
+                              um_forcing, vm_forcing, ug, vg, wpthvp, &
+                              fcor, fcor_y, um_ref, vm_ref, up2, vp2, &
+                              uprcp, vprcp, rc_coef_zm, &
+                              clubb_params, nu_vert_res_dep, ts_nudge, &
+                              iiPDF_type, &
+                              penta_solve_method, &
+                              tridiag_solve_method, &
+                              fill_holes_type, &
+                              l_predict_upwp_vpwp, &
+                              l_ho_nontrad_coriolis, &
+                              l_ho_trad_coriolis, &
+                              l_diffuse_rtm_and_thlm, &
+                              l_stability_correct_Kh_N2_zm, &
+                              l_godunov_upwind_wpxp_ta, &
+                              l_upwind_xm_ma, &
+                              l_uv_nudge, &
+                              l_tke_aniso, &
+                              l_diag_Lscale_from_tau, &
+                              l_use_C7_Richardson, &
+                              l_lmm_stepping, &
+                              l_enable_relaxed_clipping, &
+                              l_linearize_pbl_winds, &
+                              l_mono_flux_lim_thlm, &
+                              l_mono_flux_lim_rtm, &
+                              l_mono_flux_lim_um, &
+                              l_mono_flux_lim_vm, &
+                              l_mono_flux_lim_spikefix, &
+                              wprtp_cl_num, wpthlp_cl_num, upwp_cl_num, vpwp_cl_num, &
+                              stats,         &
+                              rtm, wprtp, thlm, wpthlp, &
+                              sclrm, wpsclrp, um, upwp, vm, vpwp, &
+                              um_pert, vm_pert, upwp_pert, vpwp_pert, err_info )
+
+    ! Description:
+    ! Advance the mean and flux terms by one timestep.
+
+    ! References:
+    ! https://arxiv.org/pdf/1711.03675v1.pdf#nameddest=url:wpxp_eqns
+    !
+    ! Eqn. 16 & 17 on p. 3546 of
+    ! ``A PDF-Based Model for Boundary Layer Clouds. Part I:
+    !   Method and Model Description'' Golaz, et al. (2002)
+    !   JAS, Vol. 59, pp. 3540--3551.
+
+    ! See Also
+    ! ``Equations for CLUBB'' Section 5:
+    !   /Implicit solutions for the means and fluxes/
+    !-----------------------------------------------------------------------
+
+    use parameter_indices, only: &
+        nparams,             & ! Variable(s)
+        iC6rt,               &
+        iC6rtb,              &
+        iC6rtc,              &
+        iC6thl,              &
+        iC6thlb,             &
+        iC6thlc,             &
+        iC6rt_Lscale0,       &
+        iC6thl_Lscale0,      &
+        iC7,                 &
+        iC7b,                &
+        iC7c,                &
+        iC7_Lscale0,         &
+        ic_K6,               &
+        iwpxp_L_thresh,      &
+        ialtitude_threshold, &
+        iC_uu_shr
+
+    use parameters_tunable, only: &
+        nu_vertical_res_dep    ! Type(s)
+
+    use constants_clubb, only:  &
+        fstderr, &  ! Constant
+        one, &
+        one_half, &
+        zero, &
+        eps, &
+        w_tol
+
+    use grid_class, only: &
+        grid, & ! Type
+        zt2zm_api ! Procedure
+
+    use model_flags, only: &
+        iiPDF_new,                     & ! Variable(s)
+        l_explicit_turbulent_adv_wpxp
+
+    use mono_flux_limiter, only: &
+        calc_turb_adv_range ! Procedure(s)
+
+    use pdf_parameter_module, only: &
+        implicit_coefs_terms    ! Variable Type
+
+    use clubb_precision, only:  &
+        core_rknd ! Variable(s)
+
+    use error_code, only: &
+        clubb_at_least_debug_level_api,  & ! Procedure
+        clubb_fatal_error              ! Constants
+
+    use stats_netcdf, only: &
+        stats_type, &
+        stats_update, &
+        stats_begin_budget, &
+        stats_finalize_budget
+
+    use sponge_layer_damping, only: &
+        rtm_sponge_damp_settings, &
+        thlm_sponge_damp_settings, &
+        uv_sponge_damp_settings, &
+        rtm_sponge_damp_profile, &
+        thlm_sponge_damp_profile, &
+        uv_sponge_damp_profile, &
+        sponge_damp_xm ! Procedure(s)
+
+    use err_info_type_module, only: &
+      err_info_type     ! Type
+
+    use advance_helper_module, only: &
+        calc_wp3_on_wp2    ! Procedure
+
+    use Skx_module, only: &
+        Skx_func    ! Procedure
+
+    implicit none
+
+    ! -------------------- Input Variables --------------------
+    integer, intent(in) :: &
+      nzm,      & ! Number of momentum vertical levels
+      nzt,      & ! Number of thermodynamic vertical levels
+      ngrdcol,  & ! Number of grid columns
+      sclr_dim    ! Number of passive scalars
+
+    real( kind = core_rknd ), intent(in), dimension(sclr_dim) :: &
+      sclr_tol          ! Threshold(s) on the passive scalars  [units vary]
+
+    type (grid), intent(in) :: &
+      gr
+
+    real( kind = core_rknd ), intent(in) :: &
+      dt                 ! Timestep                                 [s]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt) :: &
+      wm_zt,           & ! w wind component on thermodynamic levels [m/s]
+      wp3,             & ! <w'^3> on thermodynamic levels           [m^3/s^3]
+      Kh_zt,           & ! Eddy diffusivity on thermodynamic levels [m^2/s]
+      wp2rtp,          & ! <w'^2 r_t'> (thermodynamic levels)    [m^2/s^2 kg/kg]
+      rtm_forcing,     & ! r_t forcing (thermodynamic levels)       [(kg/kg)/s]
+      rtm_ref,         & ! rtm for nudging                          [kg/kg]
+      wp2thlp,         & ! <w'^2 th_l'> (thermodynamic levels)      [m^2/s^2 K]
+      thlm_forcing,    & ! th_l forcing (thermodynamic levels)      [K/s]
+      thlm_ref,        & ! thlm for nudging                         [K]
+      rho_ds_zt,       & ! Dry, static density on thermo. levels    [kg/m^3]
+      invrs_rho_ds_zt    ! Inv. dry, static density @ thermo. levs. [m^3/kg]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm) :: &
+      sigma_sqd_w,          & ! sigma_sqd_w on momentum levels           [-]
+      wm_zm,                & ! w wind component on momentum levels      [m/s]
+      wp2,                  & ! w'^2 (momentum levels)                   [m^2/s^2]
+      Lscale_zm,            & ! Turbulent mixing length interp to m levs [m]
+      em,                   & ! Turbulent Kinetic Energy (TKE)           [m^2/s^2]
+      Kh_zm,                & ! Eddy diffusivity on momentum levels
+      stability_correction, & ! Stability correction factor
+      invrs_tau_C6_zm,      & ! Inverse time-scale on mom. levels applied to C6 term [1/s]
+      tau_max_zm,           & ! Max. allowable eddy dissipation time scale on m-levs  [s]
+      rtpthvp,              & ! r_t'th_v' (momentum levels)              [(kg/kg) K]
+      wprtp_forcing,        & ! <w'r_t'> forcing (momentum levels)       [(kg/kg)/s^2]
+      thlpthvp,             & ! th_l'th_v' (momentum levels)             [K^2]
+      wpthlp_forcing,       & ! <w'th_l'> forcing (momentum levels)      [K/s^2]
+      rho_ds_zm,            & ! Dry, static density on momentum levels   [kg/m^3]
+      invrs_rho_ds_zm,      & ! Inv. dry, static density @ moment. levs. [m^3/kg]
+      thv_ds_zm,            & ! Dry, base-state theta_v on moment. levs. [K]
+      ! Added for clipping by Vince Larson 29 Sep 2007
+      rtp2,                 & ! r_t'^2 (momentum levels)                 [(kg/kg)^2]
+      thlp2,                & ! th_l'^2 (momentum levels)                [K^2]
+      ! End of Vince Larson's addition.
+      w_1_zm,               & ! Mean w (1st PDF component)              [m/s]
+      w_2_zm,               & ! Mean w (2nd PDF component)              [m/s]
+      varnce_w_1_zm,        & ! Variance of w (1st PDF component)       [m^2/s^2]
+      varnce_w_2_zm,        & ! Variance of w (2nd PDF component)       [m^2/s^2]
+      mixt_frac_zm            ! Weight of 1st PDF component (Sk_w dependent) [-]
+
+    logical, intent(in) :: &
+      l_implemented      ! True if CLUBB is being implemented and run in a host model
+
+    ! Additional variables for passive scalars
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt,sclr_dim) :: &
+      wp2sclrp,      & ! <w'^2 sclr'> (thermodynamic levels)   [Units vary]
+      sclrm_forcing    ! sclrm forcing (thermodynamic levels)  [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm,sclr_dim) :: &
+      sclrpthvp,     & ! <sclr' th_v'> (momentum levels)       [Units vary]
+      sclrp2           ! For clipping Vince Larson             [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm) :: &
+      Cx_fnc_Richardson    ! Cx_fnc computed from Richardson_num       [-]
+
+    type(implicit_coefs_terms), intent(in) :: &
+      pdf_implicit_coefs_terms    ! Implicit coefs / explicit terms [units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      um_forcing, & ! <u> forcing term (thermodynamic levels)      [m/s^2]
+      vm_forcing, & ! <v> forcing term (thermodynamic levels)      [m/s^2]
+      ug,         & ! <u> geostrophic wind (thermodynamic levels)  [m/s]
+      vg            ! <v> geostrophic wind (thermodynamic levels)  [m/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      wpthvp        ! <w'thv'> (momentum levels)                   [m/s K]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      uprcp,        & ! < u' r_c' >                               [(m kg)/(s kg)]
+      vprcp,        & ! < v' r_c' >                               [(m kg)/(s kg)]
+      rc_coef_zm      ! Coefficient on X'r_c' in X'th_v' equation [K/(kg/kg)]
+
+    real( kind = core_rknd ), dimension(ngrdcol), intent(in) ::  &
+      fcor,        & ! Traditional Coriolis parameter               [s^-1]
+                     ! Vertical planetary vorticity.   Proportional to sin(latitude)
+      fcor_y         ! Nontraditional Coriolis parameter            [s^-1]
+                     ! Meridional planetary vorticity. Proportional to cos(latitude)
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      um_ref, & ! Reference u wind component for nudging       [m/s]
+      vm_ref    ! Reference v wind component for nudging       [m/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      up2,    & ! Variance of the u wind component             [m^2/s^2]
+      vp2       ! Variance of the v wind component             [m^2/s^2]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nparams), intent(in) :: &
+      clubb_params    ! Array of CLUBB's tunable parameters    [units vary]
+
+    type(nu_vertical_res_dep), intent(in) :: &
+      nu_vert_res_dep    ! Vertical resolution dependent nu values
+
+    real( kind = core_rknd ), intent(in) :: &
+      ts_nudge              ! Timescale of u/v nudging             [s]
+
+    integer, intent(in) :: &
+      iiPDF_type,           & ! Selected option for the two-component normal (double
+                              ! Gaussian) PDF type to use for the w, rt, and theta-l (or
+                              ! w, chi, and eta) portion of CLUBB's multivariate,
+                              ! two-component PDF.
+      penta_solve_method,   & ! Method to solve then penta-diagonal system
+      tridiag_solve_method, & ! Specifier for method to solve tridiagonal systems
+      fill_holes_type         ! Specifier for which hole filling method to use
+
+    logical, intent(in) :: &
+      l_predict_upwp_vpwp,          & ! Flag to predict <u'w'> and <v'w'> along with <u> and <v>
+                                      ! alongside the advancement of <rt>, <w'rt'>, <thl>,
+                                      ! <wpthlp>, <sclr>, and <w'sclr'> in subroutine
+                                      ! advance_xm_wpxp.  Otherwise, <u'w'> and <v'w'> are still
+                                      ! approximated by eddy diffusivity when <u> and <v> are
+                                      ! advanced in subroutine advance_windm_edsclrm.
+      l_ho_nontrad_coriolis,        & ! Flag to implement the nontraditional Coriolis terms in the
+                                      ! prognostic equations of <w'w'>, <u'w'>, and <u'u'>.
+      l_ho_trad_coriolis,           & ! Flag to implement the traditional Coriolis terms in the
+                                      ! prognostic equations of <v'w'> and <u'w'>.
+      l_diffuse_rtm_and_thlm,       & ! This flag determines whether or not we want CLUBB to do
+                                      ! diffusion on rtm and thlm
+      l_stability_correct_Kh_N2_zm, & ! This flag determines whether or not we want CLUBB to apply
+                                      ! a stability correction
+      l_godunov_upwind_wpxp_ta,     & ! This flag determines whether we want to use an upwind
+                                      ! differencing approximation rather than a centered
+                                      ! differencing for turbulent advection terms.
+                                      ! It affects  wpxp only.
+      l_upwind_xm_ma,               & ! This flag determines whether we want to use an upwind
+                                      ! differencing approximation rather than a centered
+                                      ! differencing for turbulent or mean advection terms.
+                                      ! It affects rtm, thlm, sclrm, um and vm.
+      l_uv_nudge,                   & ! For wind speed nudging
+      l_tke_aniso,                  & ! For anisotropic turbulent kinetic energy, i.e. TKE = 1/2
+                                      ! (u'^2 + v'^2 + w'^2)
+      l_diag_Lscale_from_tau,       & ! First diagnose dissipation time tau, and then diagnose the
+                                      ! mixing length scale as Lscale = tau * tke
+      l_use_C7_Richardson,          & ! Parameterize C7 based on Richardson number
+      l_lmm_stepping,               & ! Apply Linear Multistep Method (LMM) Stepping
+      l_enable_relaxed_clipping,    & ! Flag to relax clipping on wpxp in xm_wpxp_clipping_and_stats
+      l_linearize_pbl_winds,        & ! Flag (used by E3SM) to linearize PBL winds
+      l_mono_flux_lim_thlm,         & ! Flag to turn on monotonic flux limiter for thlm
+      l_mono_flux_lim_rtm,          & ! Flag to turn on monotonic flux limiter for rtm
+      l_mono_flux_lim_um,           & ! Flag to turn on monotonic flux limiter for um
+      l_mono_flux_lim_vm,           & ! Flag to turn on monotonic flux limiter for vm
+      l_mono_flux_lim_spikefix        ! Flag to implement monotonic flux limiter code that
+                                      ! eliminates spurious drying tendencies at model top
+
+    integer, intent(inout) :: &
+      wprtp_cl_num, &
+      wpthlp_cl_num, &
+      upwp_cl_num, &
+      vpwp_cl_num
+
+    !------------------- InOut Variables -------------------
+    type(stats_type), intent(inout) :: &
+      stats
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt) ::  &
+      rtm,       & ! r_t  (total water mixing ratio)           [kg/kg]
+      thlm         ! th_l (liquid water potential temperature) [K]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm) ::  &
+      wprtp,     & ! w'r_t'                                    [(kg/kg) m/s]
+      wpthlp       ! w'th_l'                                   [K m/s]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt,sclr_dim) ::  &
+      sclrm     !                                     [Units vary]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm,sclr_dim) ::  &
+      wpsclrp   !                                     [Units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt) ::  &
+      um,   & ! <u>:  mean west-east horiz. velocity (thermo. levs.)   [m/s]
+      vm      ! <v>:  mean south-north horiz. velocity (thermo. levs.) [m/s]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm) ::  &
+      upwp, & ! <u'w'>:  momentum flux (momentum levels)               [m^2/s^2]
+      vpwp    ! <v'w'>:  momentum flux (momentum levels)               [m^2/s^2]
+
+    ! Variables used to track perturbed version of winds.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(inout) :: &
+      um_pert,   & ! perturbed <u>    [m/s]
+      vm_pert      ! perturbed <v>    [m/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(inout) :: &
+      upwp_pert, & ! perturbed <u'w'> [m^2/s^2]
+      vpwp_pert    ! perturbed <v'w'> [m^2/s^2]
+
+    type(err_info_type), intent(inout) :: &
+      err_info      ! err_info struct containing err_code and err_header
+
+    ! -------------------- Local Variables --------------------
+
+    ! Parameter Constants
+    logical, parameter :: &
+      l_iter = .true. ! True when the means and fluxes are prognosed
+
+    real( kind = core_rknd ) :: &
+      C6rt,               & ! CLUBB tunable parameter C6rt
+      C6rtb,              & ! CLUBB tunable parameter C6rtb
+      C6rtc,              & ! CLUBB tunable parameter C6rtc
+      C6thl,              & ! CLUBB tunable parameter C6thl
+      C6thlb,             & ! CLUBB tunable parameter C6thlb
+      C6thlc,             & ! CLUBB tunable parameter C6thlc
+      C7,                 & ! CLUBB tunable parameter C7
+      C7b,                & ! CLUBB tunable parameter C7b
+      C7c                   ! CLUBB tunable parameter C7c
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      C6rt_Skw_fnc, C6thl_Skw_fnc, C7_Skw_fnc, C6_term
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      wp3_zm,     & ! w'^3 on momentum levels [m^3/s^3]
+      Skw_zm,     & ! Skewness of w on momentum levels [-]
+      wp3_on_wp2    ! Smoothed wp3 / wp2 on momentum levels [m/s]
+
+    ! Eddy Diffusion for wpthlp and wprtp.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: Kw6  ! wpxp eddy diff. [m^2/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      wp3_on_wp2_zt    ! Smoothed wp3 / wp2 on thermo. levels [m/s]
+
+    ! Variables used as part of the monotonic turbulent advection scheme.
+    ! Find the lowermost and uppermost grid levels that can have an effect
+    ! on the central thermodynamic level during the course of a time step,
+    ! due to the effects of turbulent advection only.
+    integer, dimension(ngrdcol,nzt) :: &
+      low_lev_effect, & ! Index of the lowest level that has an effect.
+      high_lev_effect   ! Index of the highest level that has an effect.
+
+    ! Constant parameters as a function of Skw.
+
+    integer :: &
+      nrhs         ! Number of RHS vectors
+
+    ! Saved values of predictive fields, prior to being advanced, for use in
+    ! print statements in case of fatal error.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      rtm_old,    & ! Saved value of r_t        [kg/kg]
+      thlm_old      ! Saved value of th_l       [K]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      wprtp_old,  & ! Saved value of w'r_t'     [(kg/kg) m/s]
+      wpthlp_old    ! Saved value of w'th_l'    [K m/s]
+
+    ! -------------------- Input/Output Variables --------------------
+    ! Input/Output Variables
+    real( kind = core_rknd ), dimension(ngrdcol,nzt,sclr_dim) :: &
+      sclrm_old      ! Saved value of sclr      [units vary]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim) :: &
+      wpsclrp_old    ! Saved value of wpsclrp   [units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      um_old,   & ! Saved value of <u>       [m/s]
+      vm_old      ! Saved value of <v>       [m/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      upwp_old, & ! Saved value of <u'w'>    [m^2/s^2]
+      vpwp_old    ! Saved value of <v'w'>    [m^2/s^2]
+
+    ! LHS/RHS terms
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzt) :: &
+      lhs_diff_zt,  & ! Diffusion term for w'x'
+      lhs_ma_zt       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm) :: &
+      lhs_diff_zm,  & ! Diffusion term for w'x'
+      lhs_ma_zm       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm) :: &
+      lhs_ta_wprtp,  & ! w'r_t' turbulent advection contributions to lhs
+      lhs_ta_wpthlp, & ! w'thl' turbulent advection contributions to lhs
+      lhs_ta_wpup,   & ! w'u' turbulent advection contributions to lhs
+      lhs_ta_wpvp      ! w'v' turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm,sclr_dim) :: &
+      lhs_ta_wpsclrp    ! w'sclr' turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      rhs_ta_wprtp,  & ! w'r_t' turbulent advection contributions to rhs
+      rhs_ta_wpthlp, & ! w'thl' turbulent advection contributions to rhs
+      rhs_ta_wpup,   & ! w'u' turbulent advection contributions to rhs
+      rhs_ta_wpvp      ! w'v' turbulent advection contributions to rhs
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim) :: &
+      rhs_ta_wpsclrp    ! w'sclr' turbulent advection contributions to rhs
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm) :: &
+      lhs_tp        ! Turbulent production terms of w'x'
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt) :: &
+      lhs_ta_xm     ! Turbulent advection terms of xm
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      lhs_ac_pr2,     & ! Accumulation of w'x' and w'x' pressure term 2
+      lhs_pr1_wprtp,  & ! Pressure term 1 for w'r_t' for all grid levels
+      lhs_pr1_wpthlp, & ! Pressure term 1 for w'thl' for all grid levels
+      lhs_pr1_wpsclrp   ! Pressure term 1 for w'sclr' for all grid levels
+
+    logical :: &
+      l_scalar_calc   ! True if sclr_dim > 0
+
+    integer :: i, sclr, k
+
+    ! Whether preturbed winds are being solved.
+    logical :: l_perturbed_wind
+
+    ! -------------------- Begin Code --------------------
+
+    !$acc enter data create( C6rt_Skw_fnc, C6thl_Skw_fnc, C7_Skw_fnc, C6_term, Kw6, &
+    !$acc                 wp3_zm, Skw_zm, wp3_on_wp2, wp3_on_wp2_zt, &
+    !$acc                 low_lev_effect, high_lev_effect, rtm_old, wprtp_old, thlm_old, &
+    !$acc                 wpthlp_old, um_old, upwp_old, vm_old, &
+    !$acc                 vpwp_old, lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm, &
+    !$acc                 lhs_ta_wprtp, lhs_ta_wpthlp, lhs_ta_wpup, lhs_ta_wpvp, &
+    !$acc                 rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpup, &
+    !$acc                 rhs_ta_wpvp, lhs_tp, lhs_ta_xm, lhs_ac_pr2, &
+    !$acc                 lhs_pr1_wprtp, lhs_pr1_wpthlp )
+
+    !$acc enter data if( sclr_dim > 0 ) &
+    !$acc            create( sclrm_old, wpsclrp_old, lhs_ta_wpsclrp,  &
+    !$acc                    rhs_ta_wpsclrp, lhs_pr1_wpsclrp )
+
+    l_perturbed_wind = l_predict_upwp_vpwp .and. l_linearize_pbl_winds
+
+    wp3_zm(:,:) = zt2zm_api( nzm, nzt, ngrdcol, gr, wp3(:,:) )
+    call Skx_func( nzm, ngrdcol, wp2, wp3_zm, &
+                   w_tol, clubb_params, &
+                   Skw_zm )
+
+    call calc_wp3_on_wp2( nzm, nzt, ngrdcol, gr, wp2, wp3, &
+                          wp3_on_wp2, wp3_on_wp2_zt )
+
+    ! Check whether monotonic flux limiter flags are set appropriately
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( l_mono_flux_lim_rtm .and. .not. l_mono_flux_lim_spikefix ) then
+        write(fstderr, *) err_info%err_header_global
+        write(fstderr,*) &
+                  "l_mono_flux_lim_rtm=T with l_mono_flux_lim_spikefix=F can lead to spikes aloft."
+        ! General error -> set all entries to clubb_fatal_error
+        err_info%err_code = clubb_fatal_error
+        return
+      end if
+    end if
+
+    ! Check whether the passive scalars are present.
+    if ( sclr_dim > 0 ) then
+      l_scalar_calc = .true.
+    else
+      l_scalar_calc = .false.
+    end if
+
+    if ( iiPDF_type == iiPDF_new .and. ( .not. l_explicit_turbulent_adv_wpxp ) ) then
+       nrhs = 1
+    else
+       nrhs = 2 + sclr_dim
+       if ( l_predict_upwp_vpwp ) then
+          nrhs = nrhs + 2
+          if ( l_perturbed_wind ) then
+             nrhs = nrhs + 2
+          endif ! l_perturbed_wind
+       endif ! l_predict_upwp_vpwp
+    endif
+
+    ! Save values of predictive fields to be printed in case of crash.
+    if ( l_lmm_stepping ) then
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          rtm_old(i,k) = rtm(i,k)
+          thlm_old(i,k) = thlm(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          wprtp_old(i,k) = wprtp(i,k)
+          wpthlp_old(i,k) = wpthlp(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      if ( sclr_dim > 0 ) then
+        !$acc parallel loop gang vector collapse(3) default(present)
+        do sclr = 1, sclr_dim
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              sclrm_old(i,k,sclr) = sclrm(i,k,sclr)
+            end do
+          end do
+        end do
+        !$acc end parallel loop
+
+        !$acc parallel loop gang vector collapse(3) default(present)
+        do sclr = 1, sclr_dim
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              wpsclrp_old(i,k,sclr) = wpsclrp(i,k,sclr)
+            end do
+          end do
+        end do
+        !$acc end parallel loop
+      end if ! sclr_dim > 0
+
+      if ( l_predict_upwp_vpwp ) then
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            um_old(i,k) = um(i,k)
+            vm_old(i,k) = vm(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            upwp_old(i,k) = upwp(i,k)
+            vpwp_old(i,k) = vpwp(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+      end if ! l_predict_upwp_vpwp
+
+    end if ! l_lmm_stepping
+
+    if ( .not. l_diag_Lscale_from_tau ) then
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+
+          C6rt  = clubb_params(i,iC6rt)
+          C6rtb = clubb_params(i,iC6rtb)
+          C6rtc = clubb_params(i,iC6rtc)
+
+          ! Compute C6 as a function of Skw
+          ! The if...then is just here to save compute time
+          if ( abs(C6rt-C6rtb) > abs(C6rt+C6rtb)*eps/2 ) then
+            C6rt_Skw_fnc(i,k) = C6rtb + ( C6rt - C6rtb ) &
+                                        * exp( -one_half * (Skw_zm(i,k)/C6rtc)**2 )
+          else
+            C6rt_Skw_fnc(i,k) = C6rtb
+          end if
+
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+
+          C6thl  = clubb_params(i,iC6thl)
+          C6thlb = clubb_params(i,iC6thlb)
+          C6thlc = clubb_params(i,iC6thlc)
+
+          if ( abs(C6thl-C6thlb) > abs(C6thl+C6thlb)*eps/2 ) then
+            C6thl_Skw_fnc(i,k) = C6thlb + ( C6thl - C6thlb ) &
+                                          * exp( -one_half * (Skw_zm(i,k)/C6thlc)**2 )
+          else
+            C6thl_Skw_fnc(i,k) = C6thlb
+          end if
+
+        end do
+      end do
+      !$acc end parallel loop
+
+      ! Damp C6 as a function of Lscale in stably stratified regions
+      call damp_coefficient( nzm, ngrdcol, gr, clubb_params(:,iC6rt), C6rt_Skw_fnc, &
+                             clubb_params(:,iC6rt_Lscale0), &
+                             clubb_params(:,ialtitude_threshold), &
+                             clubb_params(:,iwpxp_L_thresh), Lscale_zm, &
+                             C6rt_Skw_fnc )
+
+      call damp_coefficient( nzm, ngrdcol, gr, clubb_params(:,iC6thl), C6thl_Skw_fnc, &
+                             clubb_params(:,iC6thl_Lscale0), &
+                             clubb_params(:,ialtitude_threshold), &
+                             clubb_params(:,iwpxp_L_thresh), Lscale_zm, &
+                             C6thl_Skw_fnc )
+
+    else ! l_diag_Lscale_from_tau
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          C6rt_Skw_fnc(i,k)  = clubb_params(i,iC6rt)
+          C6thl_Skw_fnc(i,k) = clubb_params(i,iC6thl)
+        end do
+      end do
+      !$acc end parallel loop
+    endif ! .not. l_diag_Lscale_from_tau
+
+    ! Compute C7_Skw_fnc
+    if ( l_use_C7_Richardson ) then
+
+      ! New formulation based on Richardson number
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          C7_Skw_fnc(i,k) = Cx_fnc_Richardson(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+    else
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+
+          C7  = clubb_params(i,iC7)
+          C7b = clubb_params(i,iC7b)
+          C7c = clubb_params(i,iC7c)
+
+          ! Compute C7 as a function of Skw
+          if ( abs(C7-C7b) > abs(C7+C7b)*eps/2 ) then
+            C7_Skw_fnc(i,k) = C7b + ( C7 - C7b ) &
+                                    * exp( -one_half * (Skw_zm(i,k)/C7c)**2 )
+          else
+            C7_Skw_fnc(i,k) = C7b
+          endif
+
+        end do
+      end do
+      !$acc end parallel loop
+
+      ! Damp C7 as a function of Lscale in stably stratified regions
+      call damp_coefficient( nzm, ngrdcol, gr, clubb_params(:,iC7), C7_Skw_fnc, &
+                             clubb_params(:,iC7_Lscale0), &
+                             clubb_params(:,ialtitude_threshold), &
+                             clubb_params(:,iwpxp_L_thresh), Lscale_zm, &
+                             C7_Skw_fnc )
+
+    end if ! l_use_C7_Richardson
+
+    if ( stats%l_sample ) then
+      !$acc update host( C7_Skw_fnc, C6rt_Skw_fnc, C6thl_Skw_fnc )
+      call stats_update( "C7_Skw_fnc", C7_Skw_fnc, stats )
+      call stats_update( "C6rt_Skw_fnc", C6rt_Skw_fnc, stats )
+      call stats_update( "C6thl_Skw_fnc", C6thl_Skw_fnc, stats )
+    end if
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      ! Assertion check for C7_Skw_fnc
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          if ( C7_Skw_fnc(i,k) > one .or. C7_Skw_fnc(i,k) < zero ) then
+            write(fstderr,*) err_info%err_header(i)
+            err_info%err_code(i) = clubb_fatal_error
+          end if
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc update host( err_info%err_code )
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr,*) "The C7_Skw_fnc variable is outside the valid range"
+        return
+      end if
+    end if
+
+    ! Define the Coefficent of Eddy Diffusivity for the wpthlp and wprtp.
+    ! Kw6 is used for wpthlp and wprtp, which are located on momentum levels.
+    ! Kw6 is located on thermodynamic levels.
+    ! Kw6 = c_K6 * Kh_zt
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzt
+      do i = 1, ngrdcol
+        Kw6(i,k) = clubb_params(i,ic_K6) * Kh_zt(i,k)
+      end do
+    end do
+    !$acc end parallel loop
+
+    ! Find the number of grid levels, both upwards and downwards, that can
+    ! have an effect on the central thermodynamic level during the course of
+    ! one time step due to turbulent advection.  This is used as part of the
+    ! monotonic turbulent advection scheme.
+    call calc_turb_adv_range( nzm, nzt, ngrdcol, gr, dt,                    & ! intent(in)
+                              w_1_zm, w_2_zm, varnce_w_1_zm, varnce_w_2_zm, & ! intent(in)
+                              mixt_frac_zm,                                 & ! intent(in)
+                              stats,                                        & ! intent(inout)
+                              low_lev_effect, high_lev_effect               ) ! intent(out)
+
+    ! Calculate 1st pressure terms for w'r_t', w'thl', and w'sclr'.
+    call wpxp_term_pr1_lhs( nzm, ngrdcol, gr, C6rt_Skw_fnc,           & ! Intent(in)
+                            C6thl_Skw_fnc, C7_Skw_fnc,                & ! Intent(in)
+                            invrs_tau_C6_zm, l_scalar_calc,           & ! Intent(in)
+                            lhs_pr1_wprtp, lhs_pr1_wpthlp,            & ! Intent(out)
+                            lhs_pr1_wpsclrp )                           ! Intent(out)
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzm
+      do i = 1, ngrdcol
+        C6_term(i,k) = C6rt_Skw_fnc(i,k) * invrs_tau_C6_zm(i,k)
+      end do
+    end do
+    !$acc end parallel loop
+
+    if ( stats%l_sample ) then
+      !$acc update host( C6_term )
+      call stats_update( "C6_term", C6_term, stats )
+    end if
+
+    call  calc_xm_wpxp_ta_terms( nzm, nzt, ngrdcol, sclr_dim, gr, wp2rtp, &  ! intent(in)
+                                 wp2thlp, wp2sclrp, & ! intent(in)
+                                 rho_ds_zt, invrs_rho_ds_zm, rho_ds_zm, & ! intent(in)
+                                 sigma_sqd_w, wp3_on_wp2_zt, & ! intent(in)
+                                 pdf_implicit_coefs_terms, & ! intent(in)
+                                 iiPDF_type, & ! intent(in)
+                                 l_explicit_turbulent_adv_wpxp, l_predict_upwp_vpwp, & ! intent(in)
+                                 l_scalar_calc, & ! intent(in)
+                                 l_godunov_upwind_wpxp_ta, & ! intent(in)
+                                 stats,         & ! intent(in)
+                                 lhs_ta_wprtp, lhs_ta_wpthlp, lhs_ta_wpup, & ! intent(out)
+                                 lhs_ta_wpvp, lhs_ta_wpsclrp, & ! intent(out)
+                                 rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpup, & ! intent(out)
+                                 rhs_ta_wpvp, rhs_ta_wpsclrp ) ! intent(out)
+
+    ! Calculate various terms that are the same between all LHS matricies
+    call calc_xm_wpxp_lhs_terms( nzm, nzt, ngrdcol, gr, wm_zm, wm_zt, wp2,          & ! In
+                                 Kh_zm, stability_correction, Kw6, C7_Skw_fnc,      & ! In
+                                 invrs_rho_ds_zt, invrs_rho_ds_zm, rho_ds_zt,       & ! In
+                                 rho_ds_zm, l_implemented, nu_vert_res_dep,         & ! In
+                                 l_diffuse_rtm_and_thlm,                            & ! In
+                                 l_stability_correct_Kh_N2_zm,                      & ! In
+                                 l_upwind_xm_ma,                                    & ! In
+                                 lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm,    & ! Out
+                                 lhs_tp, lhs_ta_xm, lhs_ac_pr2 ) ! Out
+
+    ! Setup and decompose matrix for each variable.
+
+    if ( ( iiPDF_type == iiPDF_new ) .and. ( .not. l_explicit_turbulent_adv_wpxp ) ) then
+
+      ! LHS matrices are unique, multiple band solves required
+      call solve_xm_wpxp_with_multiple_lhs( nzm, nzt, ngrdcol, sclr_dim, sclr_tol, gr, dt,  & ! In
+                                            l_iter, nrhs, wm_zt, wp2,                       & ! In
+                                            rtpthvp, rtm_forcing, wprtp_forcing, thlpthvp,  & ! In
+                                            thlm_forcing,   wpthlp_forcing, rho_ds_zm,      & ! In
+                                            rho_ds_zt, invrs_rho_ds_zm, invrs_rho_ds_zt,    & ! In
+                                            thv_ds_zm, rtp2, thlp2, l_implemented,          & ! In
+                                            sclrpthvp, sclrm_forcing, sclrp2,               & ! In
+                                            low_lev_effect, high_lev_effect, C7_Skw_fnc,    & ! In
+                                            lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm, & ! In
+                                            lhs_ta_wprtp, lhs_ta_wpthlp, lhs_ta_wpsclrp,    & ! In
+                                            rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpsclrp,    & ! In
+                                            lhs_tp, lhs_ta_xm, lhs_ac_pr2, lhs_pr1_wprtp,   & ! In
+                                            lhs_pr1_wpthlp, lhs_pr1_wpsclrp,                & ! In
+                                            penta_solve_method,                             & ! In
+                                            tridiag_solve_method,                           & ! In
+                                            fill_holes_type,                                & ! In
+                                            l_diffuse_rtm_and_thlm,                         & ! In
+                                            l_upwind_xm_ma,                                 & ! In
+                                            l_tke_aniso,                                    & ! In
+                                            l_enable_relaxed_clipping,                      & ! In
+                                            l_mono_flux_lim_thlm,                           & ! In
+                                            l_mono_flux_lim_rtm,                            & ! In
+                                            l_mono_flux_lim_um,                             & ! In
+                                            l_mono_flux_lim_vm,                             & ! In
+                                            l_mono_flux_lim_spikefix,                       & ! In
+                                            wprtp_cl_num, wpthlp_cl_num,                    & ! InOut
+                                            stats,                                           & ! InOut
+                                            rtm, wprtp, thlm, wpthlp, sclrm, wpsclrp,       & ! InOut
+                                            err_info )                                       ! InOut
+    else
+
+      ! LHS matrices are equivalent, only one solve required
+      call solve_xm_wpxp_with_single_lhs( nzm, nzt, ngrdcol, sclr_dim, sclr_tol, gr, dt, & ! In
+                                          l_iter, nrhs, & ! In
+                                          wm_zt, wp2, invrs_tau_C6_zm, tau_max_zm,         & ! In
+                                          rtpthvp, rtm_forcing, wprtp_forcing, thlpthvp,   & ! In
+                                          thlm_forcing, wpthlp_forcing, rho_ds_zm,         & ! In
+                                          rho_ds_zt, invrs_rho_ds_zm, invrs_rho_ds_zt,     & ! In
+                                          thv_ds_zm, rtp2, thlp2, l_implemented,           & ! In
+                                          sclrpthvp, sclrm_forcing, sclrp2, um_forcing,    & ! In
+                                          vm_forcing, ug, vg, uprcp, vprcp, rc_coef_zm, fcor, & ! In
+                                          fcor_y, up2, vp2,                                & ! In
+                                          low_lev_effect, high_lev_effect,                 & ! In
+                                          C6rt_Skw_fnc, C6thl_Skw_fnc, C7_Skw_fnc,         & ! In
+                                          lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm,  & ! In
+                                          lhs_ta_wprtp,                                    & ! In
+                                          rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpup,        & ! In
+                                          rhs_ta_wpvp, rhs_ta_wpsclrp,                     & ! In
+                                          lhs_tp, lhs_ta_xm, lhs_ac_pr2, lhs_pr1_wprtp,    & ! In
+                                          lhs_pr1_wpthlp, lhs_pr1_wpsclrp,                 & ! In
+                                          clubb_params(:,iC_uu_shr),                       & ! In
+                                          penta_solve_method,                              & ! In
+                                          tridiag_solve_method,                            & ! In
+                                          fill_holes_type,                                 & ! In
+                                          l_predict_upwp_vpwp,                             & ! In
+                                          l_ho_nontrad_coriolis,                           & ! In
+                                          l_ho_trad_coriolis,                              & ! In
+                                          l_diffuse_rtm_and_thlm,                          & ! In
+                                          l_upwind_xm_ma,                                  & ! In
+                                          l_tke_aniso,                                     & ! In
+                                          l_enable_relaxed_clipping,                       & ! In
+                                          l_perturbed_wind,                                & ! In
+                                          l_mono_flux_lim_thlm,                            & ! In
+                                          l_mono_flux_lim_rtm,                             & ! In
+                                          l_mono_flux_lim_um,                              & ! In
+                                          l_mono_flux_lim_vm,                              & ! In
+                                          l_mono_flux_lim_spikefix,                        & ! In
+                                          wprtp_cl_num, wpthlp_cl_num,                      & ! InOut
+                                          upwp_cl_num, vpwp_cl_num,                         & ! InOut
+                                          stats,                                            & ! InOut
+                                          rtm, wprtp, thlm, wpthlp,                         & ! InOut
+                                          sclrm, wpsclrp, um, upwp, vm, vpwp,               & ! InOut
+                                          um_pert, vm_pert, upwp_pert, vpwp_pert, err_info ) ! InOut
+    end if ! ( ( iiPDF_type == iiPDF_new ) .and. ( .not. l_explicit_turbulent_adv_wpxp ) )
+
+    if ( l_lmm_stepping ) then
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          thlm(i,k) = one_half * (   thlm_old(i,k) + thlm(i,k)   )
+          rtm(i,k)  = one_half * (    rtm_old(i,k) + rtm(i,k)    )
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          wpthlp(i,k) = one_half * ( wpthlp_old(i,k) + wpthlp(i,k) )
+          wprtp(i,k)  = one_half * (  wprtp_old(i,k) + wprtp(i,k)  )
+        end do
+      end do
+      !$acc end parallel loop
+
+      if ( sclr_dim > 0 ) then
+        !$acc parallel loop gang vector collapse(3) default(present)
+        do sclr = 1, sclr_dim
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              sclrm(i,k,sclr) = one_half * ( sclrm_old(i,k,sclr) + sclrm(i,k,sclr) )
+            end do
+          end do
+        end do
+        !$acc end parallel loop
+
+        !$acc parallel loop gang vector collapse(3) default(present)
+        do sclr = 1, sclr_dim
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              wpsclrp(i,k,sclr) = one_half * ( wpsclrp_old(i,k,sclr) + wpsclrp(i,k,sclr) )
+            end do
+          end do
+        end do
+        !$acc end parallel loop
+      endif ! sclr_dim > 0
+
+      if ( l_predict_upwp_vpwp ) then
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            um(i,k) = one_half * ( um_old(i,k) + um(i,k) )
+            vm(i,k) = one_half * ( vm_old(i,k) + vm(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            upwp(i,k) = one_half * ( upwp_old(i,k) + upwp(i,k) )
+            vpwp(i,k) = one_half * ( vpwp_old(i,k) + vpwp(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+      end if ! l_predict_upwp_vpwp
+
+    end if ! l_lmm_stepping
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+
+        !$acc update host( sigma_sqd_w, wm_zm, wm_zt, wp2, Lscale_zm, wp3_on_wp2, &
+        !$acc              wp3_on_wp2_zt, Kh_zt, Kh_zm, invrs_tau_C6_zm, Skw_zm, &
+        !$acc              wp2rtp, rtpthvp, rtm_forcing, wprtp_forcing, rtm_ref, wp2thlp, &
+        !$acc              thlpthvp, thlm_forcing, wpthlp_forcing, thlm_ref, rho_ds_zm, &
+        !$acc              rho_ds_zt, invrs_rho_ds_zm, invrs_rho_ds_zt, thv_ds_zm, rtp2, &
+        !$acc              thlp2, w_1_zm, w_2_zm, varnce_w_1_zm, varnce_w_2_zm, &
+        !$acc              mixt_frac_zm, em, wp2sclrp, sclrpthvp, &
+        !$acc              sclrm_forcing, sclrp2, &
+        !$acc              Cx_fnc_Richardson, um_forcing, vm_forcing, ug, vg, &
+        !$acc              wpthvp, fcor, um_ref, vm_ref, up2, vp2, uprcp, vprcp, rc_coef_zm, &
+        !$acc              rtm, wprtp, thlm, wpthlp, sclrm, wpsclrp, um, upwp, vm, vpwp, &
+        !$acc              rtm_old,wprtp_old, thlm_old, wpthlp_old, sclrm_old, wpsclrp_old, &
+        !$acc              um_old, upwp_old, vm_old, vpwp_old )
+
+        write(fstderr, *) err_info%err_header_global
+        do i = 1, ngrdcol
+          call error_prints_xm_wpxp( nzm, nzt, sclr_dim, gr%zm(i,:), gr%zt(i,:), & ! intent(in)
+                                     dt, sigma_sqd_w(i,:), wm_zm(i,:), wm_zt(i,:), & ! intent(in)
+                                     wp2(i,:), & ! intent(in)
+                                     Lscale_zm(i,:), wp3_on_wp2(i,:), & ! intent(in)
+                                     wp3_on_wp2_zt(i,:), & ! intent(in)
+                                     Kh_zt(i,:), Kh_zm(i,:), invrs_tau_C6_zm(i,:), & ! intent(in)
+                                     Skw_zm(i,:), & ! intent(in)
+                                     wp2rtp(i,:), rtpthvp(i,:), rtm_forcing(i,:), & ! intent(in)
+                                     wprtp_forcing(i,:), rtm_ref(i,:), wp2thlp(i,:), & ! intent(in)
+                                     thlpthvp(i,:), thlm_forcing(i,:), & ! intent(in)
+                                     wpthlp_forcing(i,:), thlm_ref(i,:), & ! intent(in)
+                                     rho_ds_zm(i,:), & ! intent(in)
+                                     rho_ds_zt(i,:), invrs_rho_ds_zm(i,:), & ! intent(in)
+                                     invrs_rho_ds_zt(i,:), thv_ds_zm(i,:), rtp2(i,:), & ! intent(in)
+                                     thlp2(i,:), w_1_zm(i,:), w_2_zm(i,:), & ! intent(in)
+                                     varnce_w_1_zm(i,:), varnce_w_2_zm(i,:), & ! intent(in)
+                                     mixt_frac_zm(i,:), l_implemented, em(i,:), & ! intent(in)
+                                     wp2sclrp(i,:,:), sclrpthvp(i,:,:), & ! intent(in)
+                                     sclrm_forcing(i,:,:), & ! intent(in)
+                                     sclrp2(i,:,:), Cx_fnc_Richardson(i,:), & ! intent(in)
+                                     pdf_implicit_coefs_terms, & ! intent(in)
+                                     um_forcing(i,:), vm_forcing(i,:), & ! intent(in)
+                                     ug(i,:), vg(i,:), & ! intent(in)
+                                     wpthvp(i,:), fcor(i), um_ref(i,:), & ! intent(in)
+                                     vm_ref(i,:), up2(i,:), & ! intent(in)
+                                     vp2(i,:), uprcp(i,:), vprcp(i,:), & ! intent(in)
+                                     rc_coef_zm(i,:), rtm(i,:), & ! intent(in)
+                                     wprtp(i,:), thlm(i,:), wpthlp(i,:), & ! intent(in)
+                                     sclrm(i,:,:), wpsclrp(i,:,:), & ! intent(in)
+                                     um(i,:), upwp(i,:), vm(i,:), & ! intent(in)
+                                     vpwp(i,:), rtm_old(i,:), & ! intent(in)
+                                     wprtp_old(i,:), thlm_old(i,:), & ! intent(in)
+                                     wpthlp_old(i,:), & ! intent(in)
+                                     sclrm_old(i,:,:), wpsclrp_old(i,:,:), & ! intent(in)
+                                     um_old(i,:), & ! intent(in)
+                                     upwp_old(i,:), vm_old(i,:), vpwp_old(i,:), & ! intent(in)
+                                     l_predict_upwp_vpwp, l_lmm_stepping ) ! intent(in)
+        end do
+      end if
+    end if
+
+    if ( rtm_sponge_damp_settings%l_sponge_damping ) then
+
+      !$acc update host( rtm, rtm_ref )
+
+      if ( stats%l_sample ) then
+        call stats_begin_budget( "rtm_sdmp", rtm / dt, stats )
+      end if
+
+      do i = 1, ngrdcol
+        rtm(i,:) = sponge_damp_xm( gr, nzm, nzt, dt, gr%zt(i,:), gr%zm(i,:), &
+                                   rtm_ref(i,:), rtm(i,:), rtm_sponge_damp_profile )
+      end do
+
+      if ( stats%l_sample ) then
+        call stats_finalize_budget( "rtm_sdmp", rtm / dt, stats )
+      end if
+
+      !$acc update device( rtm )
+
+    endif ! rtm_sponge_damp_settings%l_sponge_damping
+
+    if ( thlm_sponge_damp_settings%l_sponge_damping ) then
+
+      !$acc update host( thlm, thlm_ref )
+
+      if ( stats%l_sample ) then
+        call stats_begin_budget( "thlm_sdmp", thlm / dt, stats )
+      end if
+
+      do i = 1, ngrdcol
+        thlm(i,:) = sponge_damp_xm( gr, nzm, nzt, dt, gr%zt(i,:), gr%zm(i,:), &
+                                    thlm_ref(i,:), thlm(i,:), thlm_sponge_damp_profile )
+      end do
+
+      if ( stats%l_sample ) then
+        call stats_finalize_budget( "thlm_sdmp", thlm / dt, stats )
+      end if
+
+      !$acc update device( thlm )
+
+    end if ! thlm_sponge_damp_settings%l_sponge_damping
+
+    if ( l_predict_upwp_vpwp ) then
+
+      if ( uv_sponge_damp_settings%l_sponge_damping ) then
+
+        !$acc update host( um, vm, um_ref, vm_ref )
+
+        if ( stats%l_sample ) then
+          call stats_begin_budget( "um_sdmp", um / dt, stats )
+          call stats_begin_budget( "vm_sdmp", vm / dt, stats )
+        end if
+
+        do i = 1, ngrdcol
+          um(i,:) = sponge_damp_xm( gr, nzm, nzt, dt, gr%zt(i,:), gr%zm(i,:), &
+                                    um_ref(i,:), um(i,:), uv_sponge_damp_profile )
+        end do
+
+        do i = 1, ngrdcol
+          vm(i,:) = sponge_damp_xm( gr, nzm, nzt, dt, gr%zt(i,:), gr%zm(i,:), &
+                                    vm_ref(i,:), vm(i,:), uv_sponge_damp_profile )
+        end do
+
+        if ( stats%l_sample ) then
+          call stats_finalize_budget( "um_sdmp", um / dt, stats )
+          call stats_finalize_budget( "vm_sdmp", vm / dt, stats )
+        end if
+
+      !$acc update device( um, vm )
+
+      end if ! uv_sponge_damp_settings%l_sponge_damping
+
+      ! Adjust um and vm if nudging is turned on.
+      if ( l_uv_nudge ) then
+
+        ! Reflect nudging in budget
+
+        if ( stats%l_sample ) then
+          call stats_begin_budget( "um_ndg", um / dt, stats )
+          call stats_begin_budget( "vm_ndg", vm / dt, stats )
+        end if
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            um(i,k) = um(i,k) - ( ( um(i,k) - um_ref(i,k) ) * (dt/ts_nudge) )
+            vm(i,k) = vm(i,k) - ( ( vm(i,k) - vm_ref(i,k) ) * (dt/ts_nudge) )
+          end do
+        end do
+        !$acc end parallel loop
+
+        ! Reflect nudging in budget
+
+        if ( stats%l_sample ) then
+          call stats_finalize_budget( "um_ndg", um / dt, stats )
+          call stats_finalize_budget( "vm_ndg", vm / dt, stats )
+        end if
+
+      end if ! l_uv_nudge
+
+      if ( stats%l_sample ) then
+        call stats_update( "um_ref", um_ref, stats )
+        call stats_update( "vm_ref", vm_ref, stats )
+      end if
+
+    end if ! l_predict_upwp_vpwp
+
+    !$acc exit data delete( C6rt_Skw_fnc, C6thl_Skw_fnc, C7_Skw_fnc, C6_term, Kw6, &
+    !$acc                   wp3_zm, Skw_zm, wp3_on_wp2, wp3_on_wp2_zt, &
+    !$acc                   low_lev_effect, high_lev_effect, rtm_old, wprtp_old, thlm_old, &
+    !$acc                   wpthlp_old, um_old, upwp_old, vm_old, &
+    !$acc                   vpwp_old, lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm, &
+    !$acc                   lhs_ta_wprtp, lhs_ta_wpthlp, lhs_ta_wpup, lhs_ta_wpvp, &
+    !$acc                   rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpup, &
+    !$acc                   rhs_ta_wpvp, lhs_tp, lhs_ta_xm, lhs_ac_pr2, &
+    !$acc                   lhs_pr1_wprtp, lhs_pr1_wpthlp )
+
+    !$acc exit data if( sclr_dim > 0 ) &
+    !$acc           delete( sclrm_old, wpsclrp_old, lhs_ta_wpsclrp,  &
+    !$acc                   rhs_ta_wpsclrp, lhs_pr1_wpsclrp )
+
+    return
+
+  end subroutine advance_xm_wpxp
+
+  !======================================================================================
+  subroutine xm_wpxp_lhs( nzm, nzt, ngrdcol, l_iter, dt,                          & ! In
+                          l_implemented, lhs_diff_zm, lhs_diff_zt,                & ! In
+                          lhs_ma_zm, lhs_ma_zt, lhs_ta_wpxp, lhs_ta_xm,           & ! In
+                          lhs_tp, lhs_pr1, lhs_ac_pr2,                            & ! In
+                          l_diffuse_rtm_and_thlm,                                 & ! In
+                          lhs )                                                     ! Out
+
+    ! Description:
+    !   Compute LHS band diagonal matrix for xm and w'x'.
+    !   This subroutine computes the implicit portion of
+    !   the xm and w'x' equations.
+    !
+    !
+    ! Notes:
+    !
+    !   Boundary conditions:
+    !       The turbulent flux (wpxp) use fixed-point boundary conditions at both the
+    !       upper and lower boundaries.  Therefore, anything set in the wpxp loop
+    !       at both the upper and lower boundaries would be overwritten here.
+    !       However, the wpxp loop does not extend to the boundary levels.  An array
+    !       with a value of 1 at the main diagonal on the left-hand side and with
+    !       values of 0 at all other diagonals on the left-hand side will preserve the
+    !       right-hand side value at that level.
+    !
+    !           wpxp(1) ... wpxp(nzm)
+    !         [   0.0         0.0    ]
+    !         [   0.0         0.0    ]
+    !         [   1.0   ...   1.0    ]
+    !         [   0.0         0.0    ]
+    !         [   0.0         0.0    ]
+    !
+    !
+    !   LHS turbulent advection (ta) term:
+    !        An "over-implicit" weighted time step is applied to this term.
+    !        The weight of the implicit portion of this term is controlled by
+    !        the factor gamma_over_implicit_ts (abbreviated "gamma" in the
+    !        equation in order to balance a weight that is not equal to 1,
+    !        such that:
+    !             -y(t) * [ gamma * X(t+1) + ( 1 - gamma ) * X(t) ] + RHS;
+    !        where X is the variable that is being solved for in a predictive
+    !        equation (<w'x'> in this case), y(t) is the linearized portion of
+    !        the term that gets treated implicitly, and RHS is the portion of
+    !        the term that is always treated explicitly.  A weight of greater
+    !        than 1 can be applied to make the term more numerically stable.
+    !
+    !
+    !   xm: Left-hand side (implicit xm portion of the code).
+    !
+    !   Thermodynamic subdiagonal (lhs index: t_km1_tdiag)
+    !         [ x xm(k-1,<t+1>) ]
+    !   Momentum subdiagonal (lhs index: t_k_mdiag)
+    !         [ x wpxp(k,<t+1>) ]
+    !   Thermodynamic main diagonal (lhs index: t_k_tdiag)
+    !         [ x xm(k,<t+1>) ]
+    !   Momentum superdiagonal (lhs index: t_kp1_mdiag)
+    !         [ x wpxp(k+1,<t+1>) ]
+    !   Thermodynamic superdiagonal (lhs index: t_kp1_tdiag)
+    !         [ x xm(k+1,<t+1>) ]
+    !
+    !
+    !   w'x': Left-hand side (implicit w'x' portion of the code).
+    !
+    !   Momentum subdiagonal (lhs index: m_km1_mdiag)
+    !         [ x wpxp(k-1,<t+1>) ]
+    !   Thermodynamic subdiagonal (lhs index: m_km1_tdiag)
+    !         [ x xm(k-1,<t+1>) ]
+    !   Momentum main diagonal (lhs index: m_k_mdiag)
+    !         [ x wpxp(k,<t+1>) ]
+    !   Thermodynamic superdiagonal (lhs index: m_k_tdiag)
+    !         [ x xm(k,<t+1>) ]
+    !   Momentum superdiagonal (lhs index: m_kp1_mdiag)
+    !         [ x wpxp(k+1,<t+1>) ]
+    !
+    !----------------------------------------------------------------------------------
+
+    use constants_clubb, only: &
+        gamma_over_implicit_ts, & ! Constant(s)
+        zero
+
+    use clubb_precision, only:  &
+        core_rknd ! Variable(s)
+
+    implicit none
+
+    !------------------- Input Variables -------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    real( kind = core_rknd ), intent(in) ::  &
+      dt    ! Timestep                                  [s]
+
+    logical, intent(in) ::  &
+      l_implemented, & ! True if CLUBB is being implemented and run in a host model
+      l_iter
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_diff_zm,  & ! Diffusion term for w'x'
+      lhs_ma_zm,    & ! Mean advection contributions to lhs
+      lhs_ta_wpxp     ! Turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzt), intent(in) :: &
+      lhs_diff_zt,  & ! Diffusion term for xm
+      lhs_ma_zt       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm), intent(in) :: &
+      lhs_tp        ! Turbulent production terms of w'x'
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt), intent(in) :: &
+      lhs_ta_xm     ! Turbulent advection terms of xm
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      lhs_ac_pr2, & ! Accumulation of w'x' and w'x' pressure term 2
+      lhs_pr1       ! Pressure term 1 for w'x'
+
+    !------------------- Output Variable -------------------
+    real( kind = core_rknd ), intent(out), dimension(nsup+nsub+1,ngrdcol,2*nzm-1) ::  &
+      lhs ! Implicit contributions to wpxp/xm (band diag. matrix) (LAPACK)
+
+    !------------------- Local Variables -------------------
+    ! Indices
+    integer :: k
+    integer :: k_xm, k_wpxp
+
+    logical, intent(in) :: &
+      l_diffuse_rtm_and_thlm ! This flag determines whether or not we want CLUBB to do diffusion
+                             ! on rtm and thlm
+
+    real (kind = core_rknd) :: &
+      invrs_dt
+
+    integer :: i
+
+    !------------------- Begin Code -------------------
+
+    ! Initializations/precalculations
+    invrs_dt = 1.0_core_rknd / dt
+
+    ! Lower (upper) boundary for w'x' on ascending (descending) grid.
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      lhs(1,i,1) = 0.0_core_rknd
+      lhs(2,i,1) = 0.0_core_rknd
+      lhs(3,i,1) = 1.0_core_rknd
+      lhs(4,i,1) = 0.0_core_rknd
+      lhs(5,i,1) = 0.0_core_rknd
+    end do
+    !$acc end parallel loop
+
+    ! Combine xm and w'x' terms into LHS
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzt
+      do i = 1, ngrdcol
+
+        k_xm = 2*k          ! xm at even index values
+
+        ! ---- sum xm terms ----
+
+        lhs(1,i,k_xm) = zero
+
+        lhs(2,i,k_xm) = lhs_ta_xm(1,i,k)
+
+        lhs(3,i,k_xm) = invrs_dt
+
+        lhs(4,i,k_xm) = lhs_ta_xm(2,i,k)
+
+        lhs(5,i,k_xm) = zero
+
+      end do
+    end do
+    !$acc end parallel loop
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+
+        k_wpxp = 2*k - 1    ! w'x' at odd index values
+
+        ! ---- sum w'x' terms ----
+
+        lhs(1,i,k_wpxp) = lhs_ma_zm(1,i,k) + lhs_diff_zm(1,i,k) &
+                          + gamma_over_implicit_ts * lhs_ta_wpxp(1,i,k)
+
+        lhs(2,i,k_wpxp) = lhs_tp(1,i,k)
+
+        lhs(3,i,k_wpxp) = lhs_ma_zm(2,i,k) + lhs_diff_zm(2,i,k) + lhs_ac_pr2(i,k) &
+                          + gamma_over_implicit_ts * ( lhs_ta_wpxp(2,i,k) + lhs_pr1(i,k) )
+
+        lhs(4,i,k_wpxp) = lhs_tp(2,i,k)
+
+        lhs(5,i,k_wpxp) = lhs_ma_zm(3,i,k) + lhs_diff_zm(3,i,k) &
+                        + gamma_over_implicit_ts * lhs_ta_wpxp(3,i,k)
+
+      end do
+    end do
+    !$acc end parallel loop
+
+    ! Upper (lower) boundary for w'x' on ascending (descending) grid.
+    ! These were set in the loop above for simplicity, so they must be set properly here
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      lhs(1,i,2*nzm-1) = 0.0_core_rknd
+      lhs(2,i,2*nzm-1) = 0.0_core_rknd
+      lhs(3,i,2*nzm-1) = 1.0_core_rknd
+      lhs(4,i,2*nzm-1) = 0.0_core_rknd
+      lhs(5,i,2*nzm-1) = 0.0_core_rknd
+    end do
+    !$acc end parallel loop
+
+    ! LHS time tendency
+    if ( l_iter ) then
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+          k_wpxp = 2*k - 1
+          lhs(3,i,k_wpxp) = lhs(3,i,k_wpxp) + invrs_dt
+        end do
+      end do
+      !$acc end parallel loop
+    end if
+
+    ! Calculate diffusion terms for all thermodynamic grid level
+    if ( l_diffuse_rtm_and_thlm ) then
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          k_xm = 2*k
+          lhs(1,i,k_xm) = lhs(1,i,k_xm) + lhs_diff_zt(1,i,k)
+          lhs(3,i,k_xm) = lhs(3,i,k_xm) + lhs_diff_zt(2,i,k)
+          lhs(5,i,k_xm) = lhs(5,i,k_xm) + lhs_diff_zt(3,i,k)
+        end do
+      end do
+      !$acc end parallel loop
+    end if
+
+    ! Calculate mean advection terms for all momentum grid level
+    if ( .not. l_implemented ) then
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          k_xm = 2*k
+          lhs(1,i,k_xm) = lhs(1,i,k_xm) + lhs_ma_zt(1,i,k)
+          lhs(3,i,k_xm) = lhs(3,i,k_xm) + lhs_ma_zt(2,i,k)
+          lhs(5,i,k_xm) = lhs(5,i,k_xm) + lhs_ma_zt(3,i,k)
+        end do
+      end do
+      !$acc end parallel loop
+    end if
+
+    return
+
+  end subroutine xm_wpxp_lhs
+
+  !=============================================================================================
+  subroutine calc_xm_wpxp_lhs_terms( nzm, nzt, ngrdcol, gr, wm_zm, wm_zt, wp2,          & ! In
+                                     Kh_zm, stability_correction, Kw6, C7_Skw_fnc,      & ! In
+                                     invrs_rho_ds_zt, invrs_rho_ds_zm, rho_ds_zt,       & ! In
+                                     rho_ds_zm, l_implemented, nu_vert_res_dep,         & ! In
+                                     l_diffuse_rtm_and_thlm,                            & ! In
+                                     l_stability_correct_Kh_N2_zm,                      & ! In
+                                     l_upwind_xm_ma,                                    & ! In
+                                     lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm,    & ! Out
+                                     lhs_tp, lhs_ta_xm, lhs_ac_pr2 )                      ! Out
+    ! Description:
+    !   Calculate various xm and w'x' terms. These are general terms that are the same
+    !   for multiple LHS matrices, so we save computations by calculating them once
+    !   here, then reusing them where needed.
+    !
+    !-------------------------------------------------------------------------------------------
+
+    use grid_class, only:  &
+        grid, & ! Type
+        zm2zt_api, & ! Procedure(s)
+        zt2zm_api
+
+    use parameters_tunable, only: &
+        nu_vertical_res_dep    ! Type(s)
+
+    use clubb_precision, only:  &
+        core_rknd ! Variable(s)
+
+    use mean_adv, only: &
+        term_ma_zt_lhs, &
+        term_ma_zm_lhs
+
+    use diffusion, only:  &
+        diffusion_zt_lhs, &
+        diffusion_zm_lhs
+
+    use constants_clubb, only: &
+        zero_threshold, &
+        zero
+
+    implicit none
+
+    !------------------- Input Variables -------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    type (grid), intent(in) :: gr
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm) :: &
+      stability_correction,   & ! Stability correction factor
+      Kh_zm,                  & ! Eddy diffusivity on momentum levels    [m^2/s]
+      wm_zm,                  & ! w wind component on momentum levels      [m/s]
+      wp2,                    & ! w'^2 (momentum levels)               [m^2/s^2]
+      C7_Skw_fnc,             & ! C_7 parameter with Sk_w applied            [-]
+      rho_ds_zm,              & ! Dry, static density on momentum levs. [kg/m^3]
+      invrs_rho_ds_zm
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt) :: &
+      wm_zt,                  & ! w wind component on thermo. levels       [m/s]
+      Kw6,                    & ! Coef. of eddy diffusivity for w'x'     [m^2/s]
+      rho_ds_zt,              &
+      invrs_rho_ds_zt           ! Inv. dry, static density at t-levs.   [m^3/kg]
+
+    logical, intent(in) :: &
+      l_implemented   ! True if CLUBB is being implemented and run in a host model
+
+    type(nu_vertical_res_dep), intent(in) :: &
+      nu_vert_res_dep    ! Vertical resolution dependent nu values
+
+    logical, intent(in) :: &
+      l_diffuse_rtm_and_thlm,       & ! This flag determines whether or not we want CLUBB to do
+                                      ! diffusion on rtm and thlm
+      l_stability_correct_Kh_N2_zm, & ! This flag determines whether or not we want CLUBB to apply
+                                      ! a stability correction
+      l_upwind_xm_ma                  ! This flag determines whether we want to use an upwind
+                                      ! differencing approximation rather than a centered
+                                      ! differencing for turbulent or mean advection terms.
+                                      ! It affects rtm, thlm, sclrm, um and vm.
+
+    !------------------- Output Variables -------------------
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzt), intent(out) :: &
+      lhs_diff_zt,  & ! Diffusion term for xm
+      lhs_ma_zt       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(out) :: &
+      lhs_diff_zm,  & ! Diffusion term for w'x'
+      lhs_ma_zm       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm), intent(out) :: &
+      lhs_tp        ! Turbulent production terms of w'x'
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt), intent(out) :: &
+      lhs_ta_xm     ! Turbulent advection terms of xm
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(out) :: &
+      lhs_ac_pr2    ! Accumulation of w'x' and w'x' pressure term 2
+
+
+    !------------------- Local Variables -------------------
+    real (kind = core_rknd), dimension(ngrdcol,nzm) :: &
+      Kh_N2_zm, &  ! Stability correction factor
+      K_zm, &      ! Coef. of eddy diffusivity at momentum level (k)   [m^2/s]
+      Kw6_zm       ! Eddy diffusivity coefficient, momentum levels [m2/s]
+
+    real (kind = core_rknd), dimension(ngrdcol,nzt) :: &
+      K_zt         ! Eddy diffusivity coefficient, thermo. levels [m2/s]
+
+    real (kind = core_rknd) :: &
+      constant_nu ! controls the magnitude of diffusion
+
+    real (kind = core_rknd), dimension(ngrdcol) :: &
+      zeros_array
+
+    integer :: i, k
+
+    !------------------- Begin Code -------------------
+
+    !$acc enter data create( Kh_N2_zm, K_zm, K_zt, Kw6_zm, zeros_array )
+
+    ! Initializations/precalculations
+    constant_nu = 0.1_core_rknd
+    Kw6_zm = zt2zm_api( nzm, nzt, ngrdcol, gr, Kw6, zero_threshold )
+
+    ! Calculate turbulent advection terms of xm for all grid levels
+    call xm_term_ta_lhs( nzm, nzt, ngrdcol, gr,      & ! Intent(in)
+                         rho_ds_zm, invrs_rho_ds_zt, & ! Intent(in)
+                         lhs_ta_xm )                   ! Intent(out)
+
+    ! Calculate turbulent production terms of w'x' for all grid level
+    call wpxp_term_tp_lhs( nzm, ngrdcol, gr, wp2, & ! Intent(in)
+                           lhs_tp )                 ! Intent(out)
+
+    ! Calculate accumulation of w'x' and w'x' pressure term 2 of w'x' for all grid level
+    ! https://arxiv.org/pdf/1711.03675v1.pdf#nameddest=url:wpxp_pr
+    call wpxp_terms_ac_pr2_lhs( nzm, nzt, ngrdcol, gr, C7_Skw_fnc, & ! Intent(in)
+                                wm_zt, gr%invrs_dzm,               & ! Intent(in)
+                                lhs_ac_pr2 )                         ! Intent(out)
+
+    ! Calculate diffusion terms for all momentum grid level
+    call diffusion_zm_lhs( nzm, nzt, ngrdcol, gr, Kw6, Kw6_zm, nu_vert_res_dep%nu6, & ! Intent(in)
+                           invrs_rho_ds_zm, rho_ds_zt,                        & ! Intent(in)
+                           lhs_diff_zm )                                        ! Intent(out)
+
+    ! Calculate mean advection terms for all momentum grid level
+    call term_ma_zm_lhs( nzm, nzt, ngrdcol, wm_zm,       & ! Intent(in)
+                         gr%invrs_dzm, gr%weights_zm2zt,  & ! In
+                         lhs_ma_zm )                       ! Intent(out)
+
+    ! Calculate diffusion terms for all thermodynamic grid level
+    if ( l_diffuse_rtm_and_thlm ) then
+
+        if ( l_stability_correct_Kh_N2_zm ) then
+
+          !$acc parallel loop gang vector collapse(2) default(present)
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              Kh_N2_zm(i,k) = Kh_zm(i,k) / stability_correction(i,k)
+            end do
+          end do
+          !$acc end parallel loop
+
+        else
+          !$acc parallel loop gang vector collapse(2) default(present)
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              Kh_N2_zm(i,k) = Kh_zm(i,k)
+            end do
+          end do
+          !$acc end parallel loop
+        end if
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            K_zm(i,k) = Kh_N2_zm(i,k) + constant_nu
+          end do
+        end do
+        !$acc end parallel loop
+
+        K_zt = zm2zt_api( nzm, nzt, ngrdcol, gr, K_zm, zero_threshold )
+
+        !$acc parallel loop gang vector default(present)
+        do i = 1, ngrdcol
+          zeros_array(i) = zero
+        end do
+        !$acc end parallel loop
+
+        call diffusion_zt_lhs( nzm, nzt, ngrdcol, gr, K_zm, K_zt, zeros_array, & ! Intent(in)
+                               invrs_rho_ds_zt, rho_ds_zm,                & ! intent(in)
+                               lhs_diff_zt )                                ! Intent(out)
+
+    end if
+
+    ! Calculate mean advection terms for all thermodynamic grid level
+    if ( .not. l_implemented ) then
+      call term_ma_zt_lhs( nzm, nzt, ngrdcol, wm_zt, gr%weights_zt2zm, & ! intent(in)
+                           gr%invrs_dzt, gr%invrs_dzm,            & ! intent(in)
+                           l_upwind_xm_ma, gr%grid_dir,           & ! Intent(in)
+                           lhs_ma_zt )                              ! Intent(out)
+    end if
+
+    !$acc exit data delete( Kh_N2_zm, K_zm, K_zt, Kw6_zm, zeros_array )
+
+    return
+
+  end subroutine calc_xm_wpxp_lhs_terms
+
+  !=============================================================================
+  subroutine xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, solve_type, l_iter, dt, & ! In
+                          xm, wpxp, xm_forcing, wpxp_forcing, C7_Skw_fnc, & ! In
+                          xpthvp, rhs_ta, thv_ds_zm, & ! In
+                          lhs_pr1, lhs_ta_wpxp, & ! In
+                          stats,         & ! InOut
+                          rhs ) ! Out
+
+    ! Description:
+    ! Compute RHS vector for xm and w'x'.
+    ! This subroutine computes the explicit portion of
+    ! the xm and w'x' equations.
+    !
+    ! Notes:
+    !   For LHS turbulent advection (ta) term.
+    !       An "over-implicit" weighted time step is applied to this term.
+    !       The weight of the implicit portion of this term is controlled by
+    !       the factor gamma_over_implicit_ts (abbreviated "gamma" in the
+    !       expression below).  A factor is added to the right-hand side of
+    !       the equation in order to balance a weight that is not equal to 1,
+    !       such that:
+    !            -y(t) * [ gamma * X(t+1) + ( 1 - gamma ) * X(t) ] + RHS;
+    !       where X is the variable that is being solved for in a predictive
+    !       equation (<w'x'> in this case), y(t) is the linearized portion of
+    !       the term that gets treated implicitly, and RHS is the portion of
+    !       the term that is always treated explicitly.  A weight of greater
+    !       than 1 can be applied to make the term more numerically stable.
+    !
+    !   --- THIS SUBROUTINE HAS BEEN OPTIMIZED ---
+    !   Significant changes to this routine may adversely affect computational speed
+    !       - Gunther Huebler, Aug. 2018, clubb:ticket:834
+    !----------------------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid    ! Type(s)
+
+    use constants_clubb, only:  &
+        gamma_over_implicit_ts, & ! Constant(s)
+        one, &
+        zero
+
+    use clubb_precision, only:  &
+        core_rknd ! Variable(s)
+
+    implicit none
+
+    !------------------- Input Variables -------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    type (grid), target, intent(in) :: &
+      gr
+
+    integer, intent(in) :: &
+      solve_type  ! Variables being solved for.
+
+    logical, intent(in) :: l_iter
+
+    real( kind = core_rknd ), intent(in) ::  &
+      dt                 ! Timestep                                  [s]
+
+    ! For "over-implicit" weighted time step.
+    ! This vector holds output from the LHS (implicit) portion of a term at a
+    ! given vertical level.  This output is weighted and applied to the RHS.
+    ! This is used if the implicit portion of the term is "over-implicit", which
+    ! means that the LHS contribution is given extra weight (>1) in order to
+    ! increase numerical stability.  A weighted factor must then be applied to
+    ! the RHS in order to balance the weight.
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_ta_wpxp   ! Turbulent advection terms of w'x'
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      wpxp,                   & ! <w'x'> (momentum levels)          [{x un} m/s]
+      wpxp_forcing,           & ! <w'x'> forcing (momentum levs)  [{x un} m/s^2]
+      C7_Skw_fnc,             & ! C_7 parameter with Sk_w applied            [-]
+      xpthvp,                 & ! x'th_v' (momentum levels)           [{x un} K]
+      thv_ds_zm,              & ! Dry, base-state theta_v on mom. levs.      [K]
+      lhs_pr1,                & ! Pressure term 1 for w'x'
+      rhs_ta
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      xm,                     & ! xm (thermodynamic levels)               [x un]
+      xm_forcing                ! xm forcings (thermodynamic levels)  [{x un}/s]
+
+    type(stats_type), intent(inout) :: &
+      stats
+
+    !------------------- Output Variable -------------------
+    real( kind = core_rknd ), intent(out), dimension(ngrdcol,2*nzm-1) ::  &
+      rhs  ! Right-hand side of band diag. matrix. (LAPACK)
+
+    !------------------- Local Variables -------------------
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+        rhs_bp_pr3, & ! Buoyancy production of w'x' and w'x' pressure term 3
+        rhs_bp,     & ! Buoyancy production of w'x' (stats only)
+        rhs_pr3       ! w'x' pressure term 3 (stats only)
+
+    real( kind = core_rknd ) :: &
+        invrs_dt
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      C7_Skw_fnc_plus_one,      & ! stats only
+      C7_Skw_fnc_zeros,         & ! stats only
+      wpxp_forcing_stats,       & ! stats only
+      ta_over,                  & ! stats only
+      pr1_over                    ! stats only
+
+    ! Indices
+    integer :: k, k_xm, k_wpxp
+
+    integer :: &
+      rhs_lb_idx_zm, & ! Index of (momentum) lower boundary level in rhs array
+      rhs_ub_idx_zm    ! Index of (momentum) upper boundary level in rhs array
+
+    character(len=32) :: &
+      name_xm_f, &
+      name_wpxp_bp, &
+      name_wpxp_pr3, &
+      name_wpxp_f, &
+      name_wpxp_ta, &
+      name_wpxp_pr1
+
+    integer :: i
+
+    !------------------- Begin Code -------------------
+
+    !$acc enter data create( rhs_bp_pr3 )
+
+    ! Initialize output array and precalculate the reciprocal of dt
+    invrs_dt = 1.0_core_rknd / dt
+
+    ! Calculate buoyancy production of w'x' and w'x' pressure term 3
+    call wpxp_terms_bp_pr3_rhs( nzm, ngrdcol, gr, C7_Skw_fnc, thv_ds_zm, xpthvp, & ! intent(in)
+                                rhs_bp_pr3 )                                       ! intent(out)
+
+    ! Index of the momentum boundary levels
+    if ( gr%grid_dir_indx > 0 ) then
+       ! Ascending Grid
+       rhs_lb_idx_zm = 1
+       rhs_ub_idx_zm = 2*nzm-1
+    else
+       ! Descending Grid
+       rhs_lb_idx_zm = 2*nzm-1
+       rhs_ub_idx_zm = 1
+    endif
+
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      ! Set lower boundary for w'x'
+      rhs(i,rhs_lb_idx_zm) = wpxp(i,gr%k_lb_zm)
+    end do
+    !$acc end parallel loop
+
+    ! Combine terms to calculate other values, rhs(3) to rhs(gr%nz-2)
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzt
+      do i = 1, ngrdcol
+
+        k_xm = 2*k
+
+        ! RHS time tendency and forcings for xm
+        ! Note: xm forcings include the effects of microphysics,
+        !       cloud water sedimentation, radiation, and any
+        !       imposed forcings on xm.
+        rhs(i,k_xm) =  xm(i,k) * invrs_dt + xm_forcing(i,k)
+
+      end do
+    end do
+    !$acc end parallel loop
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+
+        k_wpxp = 2*k - 1
+
+        ! Calculate rhs values for w'x' using precalculated terms
+        rhs(i,k_wpxp) &
+        = rhs_bp_pr3(i,k) + wpxp_forcing(i,k) + rhs_ta(i,k) &
+          + ( one - gamma_over_implicit_ts ) &
+            * ( - lhs_ta_wpxp(2-gr%grid_dir_indx,i,k) * wpxp(i,k+gr%grid_dir_indx) &
+                - lhs_ta_wpxp(2,i,k) * wpxp(i,k) &
+                - lhs_ta_wpxp(2+gr%grid_dir_indx,i,k) * wpxp(i,k-gr%grid_dir_indx) &
+                - lhs_pr1(i,k) * wpxp(i,k) )
+
+      end do
+    end do
+    !$acc end parallel loop
+
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      ! Upper boundary for w'x'
+      rhs(i,rhs_ub_idx_zm) = 0.0_core_rknd
+    end do
+    !$acc end parallel loop
+
+    ! RHS time tendency.
+    if ( l_iter ) then
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+          k_wpxp = 2*k - 1
+          rhs(i,k_wpxp) = rhs(i,k_wpxp) + wpxp(i,k) * invrs_dt
+        end do
+      end do
+      !$acc end parallel loop
+    end if
+
+
+    if ( stats%l_sample ) then
+
+      select case ( solve_type )
+          case ( xm_wpxp_rtm )  ! rtm/wprtp budget terms
+            name_xm_f = "rtm_forcing"
+            name_wpxp_bp = "wprtp_bp"
+            name_wpxp_pr3 = "wprtp_pr3"
+            name_wpxp_f = "wprtp_forcing"
+            name_wpxp_ta = "wprtp_ta"
+            name_wpxp_pr1 = "wprtp_pr1"
+          case ( xm_wpxp_thlm ) ! thlm/wpthlp budget terms
+            name_xm_f = "thlm_forcing"
+            name_wpxp_bp = "wpthlp_bp"
+            name_wpxp_pr3 = "wpthlp_pr3"
+            name_wpxp_f = "wpthlp_forcing"
+            name_wpxp_ta = "wpthlp_ta"
+            name_wpxp_pr1 = "wpthlp_pr1"
+          case ( xm_wpxp_um )  ! um/upwp budget terms
+            name_xm_f = ""
+            name_wpxp_bp = "upwp_bp"
+            name_wpxp_pr3 = "upwp_pr3"
+            name_wpxp_f = ""
+            name_wpxp_ta = "upwp_ta"
+            name_wpxp_pr1 = "upwp_pr1"
+          case ( xm_wpxp_vm )  ! vm/vpwp budget terms
+            name_xm_f = ""
+            name_wpxp_bp = "vpwp_bp"
+            name_wpxp_pr3 = "vpwp_pr3"
+            name_wpxp_f = ""
+            name_wpxp_ta = "vpwp_ta"
+            name_wpxp_pr1 = "vpwp_pr1"
+          case default    ! this includes the sclrm case
+            name_xm_f = ""
+            name_wpxp_bp = ""
+            name_wpxp_pr3 = ""
+            name_wpxp_f = ""
+            name_wpxp_ta = ""
+            name_wpxp_pr1 = ""
+      end select
+
+      C7_Skw_fnc_zeros    = zero
+      C7_Skw_fnc_plus_one = C7_Skw_fnc + one
+
+      !$acc data copyin( C7_Skw_fnc_zeros, C7_Skw_fnc_plus_one ) &
+      !$acc      copyout( rhs_bp, rhs_pr3 )
+
+      ! Statistics: explicit contributions for wpxp.
+      ! w'x' term bp is completely explicit; call stat_update_var.
+      ! Note:  To find the contribution of w'x' term bp, substitute 0 for the
+      !        C_7 skewness function input to function wpxp_terms_bp_pr3_rhs.
+      call wpxp_terms_bp_pr3_rhs( nzm, ngrdcol, gr, C7_Skw_fnc_zeros,   & ! intent(in)
+                                  thv_ds_zm, xpthvp,                    & ! intent(in)
+                                  rhs_bp )                                ! intent(out)
+
+      ! w'x' term pr3 is completely explicit; call stat_update_var.
+      ! Note:  To find the contribution of w'x' term pr3, add 1 to the
+      !        C_7 skewness function input to function wpxp_terms_bp_pr2_rhs.
+      call wpxp_terms_bp_pr3_rhs( nzm, ngrdcol, gr, C7_Skw_fnc_plus_one, & ! intent(in)
+                                  thv_ds_zm, xpthvp,                     & ! intent(in)
+                                  rhs_pr3 )                                ! intent(out)
+
+      !$acc end data
+
+      !$acc update host( lhs_ta_wpxp, xm, wpxp, xm_forcing, wpxp_forcing, &
+      !$acc              C7_Skw_fnc, xpthvp, thv_ds_zm, lhs_pr1, rhs_ta, rhs )
+
+      ! Keep the bp/pr3 split consistent with the legacy stats decomposition.
+      ! rhs_bp uses C7_Skw_fnc=0 and rhs_pr3 uses C7_Skw_fnc+1.
+      call stats_update( name_wpxp_bp, rhs_bp, stats )
+      call stats_update( name_wpxp_pr3, rhs_pr3, stats )
+
+      if ( len_trim(name_wpxp_f) > 0 ) then
+        wpxp_forcing_stats(:,1) = 0.0_core_rknd
+        wpxp_forcing_stats(:,nzm) = 0.0_core_rknd
+        wpxp_forcing_stats(:,2:nzm-1) = wpxp_forcing(:,2:nzm-1)
+        ! w'x' forcing term is completely explicit; call stat_update_var_pt.
+        call stats_update( name_wpxp_f, wpxp_forcing_stats, stats )
+      end if
+
+      if ( len_trim(name_wpxp_ta) > 0 ) then
+        ! <w'x'> term ta has both implicit and explicit components; call
+        ! stat_begin_update_pt.  Since stat_begin_update_pt automatically
+        ! subtracts the value sent in, reverse the sign on
+        ! xpyp_term_ta_pdf_rhs.
+        ! Start with the explicit rhs term via stats_begin_budget.
+        call stats_begin_budget( name_wpxp_ta, rhs_ta, stats )
+        ta_over(:,1) = 0.0_core_rknd
+        do k = 2, nzm-1
+          do i = 1, ngrdcol
+            ta_over(i,k) = ( one - gamma_over_implicit_ts ) &
+              * ( - lhs_ta_wpxp(2-gr%grid_dir_indx,i,k) * wpxp(i,k+gr%grid_dir_indx) &
+                  - lhs_ta_wpxp(2,i,k) * wpxp(i,k) &
+                - lhs_ta_wpxp(2+gr%grid_dir_indx,i,k) * wpxp(i,k-gr%grid_dir_indx) )
+          end do
+        end do
+        ta_over(:,nzm) = 0.0_core_rknd
+        ! Note:  An "over-implicit" weighted time step is applied to this term.
+        !        A weighting factor of greater than 1 may be used to make the
+        !        term more numerically stable (see note above for RHS
+        !        contribution from "over-implicit" weighted time step for LHS
+        !        turbulent advection (ta) term).
+        call stats_update_budget( name_wpxp_ta, ta_over, stats )
+      end if
+
+      if ( len_trim(name_wpxp_pr1) > 0 ) then
+        ! w'x' term pr1 is normally completely implicit.  However, there is a
+        ! RHS contribution from the "over-implicit" weighted time step.
+        ! RHS contribution from the "over-implicit" weighted time step.  A
+        ! weighting factor of greater than 1 may be used to make the term more
+        ! numerically stable (see note above for RHS contribution from
+        ! "over-implicit" weighted time step for LHS turbulent advection (ta)
+        ! term).  Therefore, w'x' term pr1 has both implicit and explicit
+        ! components; call stat_begin_update_pt.  Since stat_begin_update_pt
+        ! Therefore, w'x' term pr1 has both implicit and explicit components;
+        ! call stat_begin_update_pt.  Since stat_begin_update_pt
+        ! automatically subtracts the value sent in, reverse the sign on the
+        ! input value.
+        pr1_over(:,1) = 0.0_core_rknd
+        do k = 2, nzm-1
+          do i = 1, ngrdcol
+            pr1_over(i,k) = ( one - gamma_over_implicit_ts ) * lhs_pr1(i,k) * wpxp(i,k)
+          end do
+        end do
+        pr1_over(:,nzm) = 0.0_core_rknd
+        call stats_begin_budget( name_wpxp_pr1, pr1_over, stats )
+      end if
+
+      ! Statistics: explicit contributions for xm
+      !             (including microphysics/radiation).
+      ! xm forcings term is completely explicit; call stat_update_var_pt.
+      ! xm forcing (e.g., large-scale forcing and source terms) is explicit.
+      call stats_update( name_xm_f, xm_forcing, stats )
+
+    end if
+
+    !$acc exit data delete( rhs_bp_pr3 )
+
+    return
+
+  end subroutine xm_wpxp_rhs
+
+  !=============================================================================================
+  subroutine calc_xm_wpxp_ta_terms( nzm, nzt, ngrdcol, sclr_dim, gr, wp2rtp, &
+                                    wp2thlp, wp2sclrp, &
+                                    rho_ds_zt, invrs_rho_ds_zm, rho_ds_zm, &
+                                    sigma_sqd_w, wp3_on_wp2_zt, &
+                                    pdf_implicit_coefs_terms, &
+                                    iiPDF_type, &
+                                    l_explicit_turbulent_adv_wpxp, l_predict_upwp_vpwp, &
+                                    l_scalar_calc, &
+                                    l_godunov_upwind_wpxp_ta, &
+                                    stats,         &
+                                    lhs_ta_wprtp, lhs_ta_wpthlp, lhs_ta_wpup, &
+                                    lhs_ta_wpvp, lhs_ta_wpsclrp, &
+                                    rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpup, &
+                                    rhs_ta_wpvp, rhs_ta_wpsclrp )
+  !
+  ! Description: This subroutine calculates the turbulent advection terms for
+  !              the left and right hand side matrices. Solutions may be entirely
+  !              explicit, entirely implicit, or mixed between, depending on
+  !              various flags and the PDF type.
+  !---------------------------------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid,   & ! Type
+        zm2zt_api
+
+    use clubb_precision, only: &
+        core_rknd  ! Variable(s)
+
+    use constants_clubb, only: &
+        one, &
+        zero, &
+        zero_threshold
+
+    use pdf_parameter_module, only: &
+        implicit_coefs_terms    ! Variable Type
+
+    use turbulent_adv_pdf, only: &
+        xpyp_term_ta_pdf_lhs, &  ! Procedures
+        xpyp_term_ta_pdf_lhs_godunov, &
+        xpyp_term_ta_pdf_rhs
+
+    use model_flags, only: &
+        iiPDF_ADG1,       & ! Integer constants
+        iiPDF_new,        &
+        iiPDF_new_hybrid
+
+    implicit none
+
+    !------------------- Input Variables -------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol, &
+      sclr_dim
+
+    type (grid), intent(in) :: gr
+
+    type(implicit_coefs_terms), intent(in) :: &
+      pdf_implicit_coefs_terms    ! Implicit coefs / explicit terms [units vary]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      wp2rtp, &
+      wp2thlp, &
+      rho_ds_zt, &
+      wp3_on_wp2_zt
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      invrs_rho_ds_zm, &
+      rho_ds_zm, &
+      sigma_sqd_w
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt,sclr_dim), intent(in) :: &
+      wp2sclrp
+
+    integer, intent(in) :: &
+      iiPDF_type    ! Selected option for the two-component normal (double
+                    ! Gaussian) PDF type to use for the w, rt, and theta-l (or
+                    ! w, chi, and eta) portion of CLUBB's multivariate,
+                    ! two-component PDF.
+
+    logical, intent(in) :: &
+      l_explicit_turbulent_adv_wpxp, &
+      l_scalar_calc, &
+      l_predict_upwp_vpwp
+
+    logical, intent(in) :: &
+      l_godunov_upwind_wpxp_ta    ! This flag determines whether we want to use an upwind
+                                  ! differencing approximation rather than a centered
+                                  ! differencing for turbulent advection terms.
+                                  ! It affects  wpxp only.
+
+    logical, parameter :: &
+      l_dummy_false = .false. ! This flag is set to false in order to replace the flag
+                              ! passed into the xpyp_term_ta_pdf_rhs subroutine.
+                              ! This stems from removing the l_upwind_wpxp_ta flag.
+                              ! More information on this can be found on issue #926
+                              ! on the clubb repository.
+
+    type(stats_type), intent(inout) :: &
+      stats
+
+    !------------------- Output Variables -------------------
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(out) :: &
+      lhs_ta_wprtp, &
+      lhs_ta_wpthlp, &
+      lhs_ta_wpup, &
+      lhs_ta_wpvp
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm,sclr_dim), intent(out) :: &
+      lhs_ta_wpsclrp
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(out) :: &
+      rhs_ta_wprtp, &
+      rhs_ta_wpthlp, &
+      rhs_ta_wpup, &
+      rhs_ta_wpvp
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim), intent(out) :: &
+      rhs_ta_wpsclrp
+
+    !------------------- Local Variables -------------------
+
+    ! Variables for turbulent advection of predictive variances and covariances.
+
+    ! <w'^2 rt'> = coef_wp2rtp_implicit * <w'rt'> + term_wp2rtp_explicit
+    real ( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      coef_wp2rtp_implicit, & ! Coefficient that is multiplied by <w'rt'>  [m/s]
+      term_wp2rtp_explicit    ! Term that is on the RHS          [m^2/s^2 kg/kg]
+
+    real ( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      coef_wp2rtp_implicit_zm, & ! coef_wp2rtp_implicit interp. to m-levs. [m/s]
+      term_wp2rtp_explicit_zm    ! term_wp2rtp_expl intrp m-levs [m^2/s^2 kg/kg]
+
+    ! <w'^2 thl'> = coef_wp2thlp_implicit * <w'thl'> + term_wp2thlp_explicit
+    real ( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      coef_wp2thlp_implicit, & ! Coef. that is multiplied by <w'thl'>      [m/s]
+      term_wp2thlp_explicit    ! Term that is on the RHS             [m^2/s^2 K]
+
+    real ( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      coef_wp2thlp_implicit_zm, & ! coef_wp2thlp_implicit interp. m-levs.  [m/s]
+      term_wp2thlp_explicit_zm    ! term_wp2thlp_expl interp. m-levs [m^2/s^2 K]
+
+    ! <w'^2 sclr'> = coef_wp2sclrp_implicit * <w'sclr'> + term_wp2sclrp_explicit
+    real ( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      term_wp2sclrp_explicit    ! Term that is on the RHS    [m^2/s^2(un. vary)]
+
+    real ( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      term_wp2sclrp_explicit_zm    ! term_wp2sclrp_expl intrp zm [m^2/s^2(un v)]
+
+    ! Sign of turbulent velocity (used for "upwind" turbulent advection)
+    real ( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      sgn_t_vel_wprtp,  & ! Sign of the turbulent velocity for <w'rt'>       [-]
+      sgn_t_vel_wpthlp    ! Sign of the turbulent velocity for <w'thl'>      [-]
+
+    real ( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      sgn_t_vel_wpsclrp    ! Sign of the turbulent velocity for <w'sclr'>    [-]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      a1_coef
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      a1_coef_zt
+
+    integer :: i, k, b, sclr
+
+    !------------------- Begin Code -------------------
+
+    !$acc enter data create( coef_wp2rtp_implicit, term_wp2rtp_explicit, coef_wp2rtp_implicit_zm, &
+    !$acc                 term_wp2rtp_explicit_zm, coef_wp2thlp_implicit, term_wp2thlp_explicit, &
+    !$acc                 coef_wp2thlp_implicit_zm, term_wp2thlp_explicit_zm, &
+    !$acc                 sgn_t_vel_wprtp, sgn_t_vel_wpthlp, &
+    !$acc                 a1_coef, a1_coef_zt )
+
+    !$acc enter data if( sclr_dim > 0 ) &
+    !$acc            create( term_wp2sclrp_explicit, term_wp2sclrp_explicit_zm, sgn_t_vel_wpsclrp )
+
+    ! Set up the implicit coefficients and explicit terms for turbulent
+    ! advection of <w'rt'>, <w'thl'>, and <w'sclr'>.
+    if ( l_explicit_turbulent_adv_wpxp ) then
+
+      ! The turbulent advection of <w'x'> is handled explicitly
+
+      ! The turbulent advection of <w'x'> is handled explicitly, the
+      ! terms are calculated only for the RHS matrices. The
+      ! term_wp2xp_explicit terms are equal to <w'x'> as calculated using PDF
+      ! parameters, which are general for any PDF type. The values of
+      ! <w'x'> are calculated on thermodynamic levels.
+
+      ! These coefficients only need to be set if stats output is on
+
+      if ( stats%l_sample ) then
+        coef_wp2rtp_implicit(:,:)  = zero
+        coef_wp2thlp_implicit(:,:) = zero
+      end if
+
+      ! The turbulent advection terms are handled entirely explicitly. Thus the LHS
+      ! terms can be set to zero.
+      !$acc parallel loop gang vector collapse(3) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          do b = 1, ndiags3
+            lhs_ta_wprtp(b,i,k) = zero
+            lhs_ta_wpthlp(b,i,k) = zero
+          end do
+        end do
+      end do
+      !$acc end parallel loop
+
+      if ( l_scalar_calc ) then
+        !$acc parallel loop gang vector default(present) collapse(4)
+        do sclr = 1, sclr_dim
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              do b = 1, ndiags3
+                lhs_ta_wpsclrp(b,i,k,sclr_dim) = zero
+              end do
+            end do
+          end do
+        end do
+        !$acc end parallel loop
+      end if
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          term_wp2rtp_explicit(i,k)  = wp2rtp(i,k)
+          term_wp2thlp_explicit(i,k) = wp2thlp(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      ! Calculate the RHS turbulent advection term for <w'r_t'>
+      call xpyp_term_ta_pdf_rhs( nzm, nzt, ngrdcol, gr, term_wp2rtp_explicit, & ! Intent(in)
+                                 rho_ds_zt, rho_ds_zm,                  & ! Intent(in)
+                                 invrs_rho_ds_zm,                       & ! Intent(in)
+                                 l_dummy_false,                         & ! Intent(in)
+                                 sgn_t_vel_wprtp,                       & ! Intent(in)
+                                 term_wp2rtp_explicit_zm,               & ! Intent(in)
+                                 rhs_ta_wprtp )                           ! Intent(out)
+
+      ! Calculate the RHS turbulent advection term for <w'thl'>
+      call xpyp_term_ta_pdf_rhs( nzm, nzt, ngrdcol, gr, term_wp2thlp_explicit,  & ! Intent(in)
+                                 rho_ds_zt, rho_ds_zm,                    & ! Intent(in)
+                                 invrs_rho_ds_zm,                         & ! Intent(in)
+                                 l_dummy_false,                           & ! Intent(in)
+                                 sgn_t_vel_wpthlp,                        & ! Intent(in)
+                                 term_wp2thlp_explicit_zm,                & ! Intent(in)
+                                 rhs_ta_wpthlp )                            ! Intent(out)
+
+      do sclr = 1, sclr_dim, 1
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            term_wp2sclrp_explicit(i,k) = wp2sclrp(i,k,sclr)
+          end do
+        end do
+        !$acc end parallel loop
+
+        ! Calculate the RHS turbulent advection term for <w'thl'>
+        call xpyp_term_ta_pdf_rhs( nzm, nzt, ngrdcol, gr, term_wp2sclrp_explicit, & ! Intent(in)
+                                   rho_ds_zt, rho_ds_zm,                    & ! Intent(in)
+                                   invrs_rho_ds_zm,                         & ! Intent(in)
+                                   l_dummy_false,                           & ! Intent(in)
+                                   sgn_t_vel_wpsclrp,                       & ! Intent(in)
+                                   term_wp2sclrp_explicit_zm,               & ! Intent(in)
+                                   lhs_ta_wpsclrp(:,:,:,sclr) )                  ! Intent(out)
+
+      end do ! sclr = 1, sclr_dim, 1
+
+    else ! .not. l_explicit_turbulent_adv_xpyp
+
+      ! The turbulent advection of <w'x'> is handled implicitly or
+      ! semi-implicitly.
+
+      if ( iiPDF_type == iiPDF_ADG1 ) then
+
+        ! The ADG1 PDF is used.
+
+        ! Calculate the implicit coefficients and explicit terms on
+        ! thermodynamic grid levels.
+
+        ! Calculate a_1.
+        ! It is a variable that is a function of sigma_sqd_w (where
+        ! sigma_sqd_w is located on momentum levels).
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            a1_coef(i,k) = one / ( one - sigma_sqd_w(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+        ! Interpolate a_1 from momentum levels to thermodynamic levels.  This
+        ! will be used for the <w'x'> turbulent advection (ta) term.
+        a1_coef_zt(:,:) = zm2zt_api( nzm, nzt, ngrdcol, gr, a1_coef, &
+                                     zero_threshold )   ! Positive def. quantity
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            coef_wp2rtp_implicit(i,k) = a1_coef_zt(i,k) * wp3_on_wp2_zt(i,k)
+            coef_wp2thlp_implicit(i,k) = coef_wp2rtp_implicit(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+
+        if ( .not. l_godunov_upwind_wpxp_ta ) then
+
+          ! Calculate the LHS turbulent advection term for <w'r_t'>
+          call xpyp_term_ta_pdf_lhs( nzm, nzt, ngrdcol, gr, coef_wp2rtp_implicit, & ! Intent(in)
+                                     rho_ds_zt, rho_ds_zm,                  & ! Intent(in)
+                                     invrs_rho_ds_zm,                       & ! Intent(in)
+                                     l_dummy_false,                         & ! Intent(in)
+                                     sgn_t_vel_wprtp,                       & ! Intent(in)
+                                     coef_wp2rtp_implicit_zm,               & ! Intent(in)
+                                     lhs_ta_wprtp )                           ! Intent(out)
+
+        else
+
+          ! Godunov-like method for the vertical discretization of ta term
+          !$acc parallel loop gang vector default(present) collapse(2)
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              coef_wp2rtp_implicit(i,k) = a1_coef_zt(i,k) * wp3_on_wp2_zt(i,k)
+              coef_wp2thlp_implicit(i,k) = coef_wp2rtp_implicit(i,k)
+            end do
+          end do
+          !$acc end parallel loop
+
+          call xpyp_term_ta_pdf_lhs_godunov( nzm, nzt, ngrdcol, gr,       & ! Intent(in)
+                                             coef_wp2rtp_implicit,        & ! Intent(in)
+                                             invrs_rho_ds_zm, rho_ds_zm,  & ! Intent(in)
+                                             lhs_ta_wprtp )                 ! Intent(out)
+
+        end if
+
+        ! For ADG1, the LHS turbulent advection terms for
+        ! <w'r_t'>, <w'thl'>, <w'sclr'> are all equal
+        !$acc parallel loop gang vector default(present) collapse(3)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            do b = 1, ndiags3
+              lhs_ta_wpthlp(b,i,k) = lhs_ta_wprtp(b,i,k)
+            end do
+          end do
+        end do
+        !$acc end parallel loop
+
+        if ( l_scalar_calc ) then
+          !$acc parallel loop gang vector default(present) collapse(4)
+          do sclr = 1, sclr_dim
+            do k = 1, nzm
+              do i = 1, ngrdcol
+                do b = 1, ndiags3
+                  lhs_ta_wpsclrp(b,i,k,sclr) = lhs_ta_wprtp(b,i,k)
+                end do
+              end do
+            end do
+          end do
+          !$acc end parallel loop
+        end if
+
+        if ( stats%l_sample ) then
+          !$acc parallel loop gang vector collapse(2) default(present)
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              term_wp2rtp_explicit(i,k) = zero
+              term_wp2thlp_explicit(i,k) = zero
+            end do
+          end do
+          !$acc end parallel loop
+        end if
+
+        ! The <w'r_t'>, <w'thl'>, <w'sclr'> turbulent advection terms are entirely implicit.
+        ! Set the RHS turbulent advection terms to 0
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            rhs_ta_wprtp(i,k) = zero
+            rhs_ta_wpthlp(i,k) = zero
+          end do
+        end do
+        !$acc end parallel loop
+
+        if ( l_scalar_calc ) then
+          !$acc parallel loop gang vector default(present) collapse(3)
+          do sclr = 1, sclr_dim
+            do k = 1, nzm
+              do i = 1, ngrdcol
+                rhs_ta_wpsclrp(i,k,sclr) = zero
+              end do
+            end do
+          end do
+          !$acc end parallel loop
+        end if
+
+        if ( l_predict_upwp_vpwp ) then
+
+          ! Predict <u> and <u'w'>, as well as <v> and <v'w'>.
+          ! These terms are equal to the <w'r_t'> terms as well in this case
+          !$acc parallel loop gang vector default(present) collapse(3)
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              do b = 1, ndiags3
+                lhs_ta_wpup(b,i,k) = lhs_ta_wprtp(b,i,k)
+                lhs_ta_wpvp(b,i,k) = lhs_ta_wprtp(b,i,k)
+              end do
+            end do
+          end do
+          !$acc end parallel loop
+
+          ! The <w'u'> and <w'v'> turbulent advection terms are entirely implicit.
+          ! Set the RHS turbulent advection terms to 0
+          !$acc parallel loop gang vector collapse(2) default(present)
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              rhs_ta_wpup(i,k) = zero
+              rhs_ta_wpvp(i,k) = zero
+            end do
+          end do
+          !$acc end parallel loop
+
+        endif
+
+      elseif ( iiPDF_type == iiPDF_new ) then
+
+        ! The new PDF is used.
+
+        ! Unpack the variables coef_wp2rtp_implicit, term_wp2rtp_explicit,
+        ! coef_wp2thlp_implicit, and term_wp2thlp_explicit from
+        ! pdf_implicit_coefs_terms.  The PDF parameters and the resulting
+        ! implicit coefficients and explicit terms are calculated on
+        ! thermodynamic levels.
+        do i = 1, ngrdcol
+          coef_wp2rtp_implicit(i,:)  = pdf_implicit_coefs_terms%coef_wp2rtp_implicit(i,:)
+          coef_wp2thlp_implicit(i,:) = pdf_implicit_coefs_terms%coef_wp2thlp_implicit(i,:)
+          term_wp2rtp_explicit(i,:)  = pdf_implicit_coefs_terms%term_wp2rtp_explicit(i,:)
+          term_wp2thlp_explicit(i,:) = pdf_implicit_coefs_terms%term_wp2thlp_explicit(i,:)
+        end do
+
+
+        ! Calculate the LHS turbulent advection term for <w'rt'>
+        call xpyp_term_ta_pdf_lhs( nzm, nzt, ngrdcol, gr, coef_wp2rtp_implicit, & ! Intent(in)
+                                   rho_ds_zt, rho_ds_zm,                  & ! Intent(in)
+                                   invrs_rho_ds_zm,                       & ! Intent(in)
+                                   l_dummy_false,                         & ! Intent(in)
+                                   sgn_t_vel_wprtp,                       & ! Intent(in)
+                                   coef_wp2rtp_implicit_zm,               & ! Intent(in)
+                                   lhs_ta_wprtp )                           ! Intent(out)
+
+        ! Calculate the RHS turbulent advection term for <w'rt'>
+        call xpyp_term_ta_pdf_rhs( nzm, nzt, ngrdcol, gr, term_wp2rtp_explicit, & ! Intent(in)
+                                   rho_ds_zt, rho_ds_zm,                  & ! Intent(in)
+                                   invrs_rho_ds_zm,                       & ! Intent(in)
+                                   l_dummy_false,                         & ! Intent(in)
+                                   sgn_t_vel_wprtp,                       & ! Intent(in)
+                                   term_wp2rtp_explicit_zm,               & ! Intent(in)
+                                   rhs_ta_wprtp )                           ! Intent(out)
+
+
+        ! Calculate the LHS turbulent advection term for <w'thl'>
+        call xpyp_term_ta_pdf_lhs( nzm, nzt, ngrdcol, gr, coef_wp2thlp_implicit,  & ! Intent(in)
+                                   rho_ds_zt, rho_ds_zm,                    & ! Intent(in)
+                                   invrs_rho_ds_zm,                         & ! Intent(in)
+                                   l_dummy_false,                           & ! Intent(in)
+                                   sgn_t_vel_wpthlp,                        & ! Intent(in)
+                                   coef_wp2thlp_implicit_zm,                & ! Intent(in)
+                                   lhs_ta_wpthlp )                            ! Intent(out)
+
+        ! Calculate the RHS turbulent advection term for <w'thl'>
+        call xpyp_term_ta_pdf_rhs( nzm, nzt, ngrdcol, gr, term_wp2thlp_explicit, & ! Intent(in)
+                                   rho_ds_zt, rho_ds_zm,                  & ! Intent(in)
+                                   invrs_rho_ds_zm,                       & ! Intent(in)
+                                   l_dummy_false,                         & ! Intent(in)
+                                   sgn_t_vel_wpthlp,                      & ! Intent(in)
+                                   term_wp2thlp_explicit_zm,              & ! Intent(in)
+                                   rhs_ta_wpthlp ) ! Intent(out)
+
+        ! The code for the scalar variables will be set up later.
+        lhs_ta_wpsclrp(:,:,:,:) = zero
+        rhs_ta_wpsclrp(:,:,:) = zero
+
+      elseif ( iiPDF_type == iiPDF_new_hybrid ) then
+
+        ! The new hybrid PDF is used.
+
+        ! Unpack the variable coef_wp2rtp_implicit from the structure
+        ! pdf_implicit_coefs_terms.  The values of coef_wp2thlp_implicit,
+        ! coef_wp2up_implicit, coef_wp2vp_implict, and coef_wp2sclrp_implicit
+        ! are all equal to coef_wp2rtp_implicit.  The PDF parameters and the
+        ! resulting implicit coefficients are calculated on thermodynamic
+        ! levels.
+        do i = 1, ngrdcol
+          coef_wp2rtp_implicit(i,:) = pdf_implicit_coefs_terms%coef_wp2rtp_implicit(i,:)
+          coef_wp2thlp_implicit(i,:) = coef_wp2rtp_implicit(i,:)
+        end do
+
+
+        ! Calculate the LHS turbulent advection term for <w'rt'>
+        call xpyp_term_ta_pdf_lhs( nzm, nzt, ngrdcol, gr, coef_wp2rtp_implicit, & ! Intent(in)
+                                   rho_ds_zt, rho_ds_zm,                  & ! Intent(in)
+                                   invrs_rho_ds_zm,                       & ! Intent(in)
+                                   l_dummy_false,                         & ! Intent(in)
+                                   sgn_t_vel_wprtp,                       & ! Intent(in)
+                                   coef_wp2rtp_implicit_zm,               & ! Intent(in)
+                                   lhs_ta_wprtp )                           ! Intent(out)
+
+        ! For the new hybrid PDF, the LHS turbulent advection terms for
+        ! <w'r_t'>, <w'thl'>, and <w'sclr'> are all the same.
+        lhs_ta_wpthlp(:,:,:) = lhs_ta_wprtp(:,:,:)
+
+        if ( l_scalar_calc ) then
+          do sclr = 1, sclr_dim
+            lhs_ta_wpsclrp(:,:,:,sclr) = lhs_ta_wprtp(:,:,:)
+          end do
+        end if
+
+        if ( stats%l_sample ) then
+          term_wp2rtp_explicit(:,:) = zero
+          term_wp2thlp_explicit(:,:) = zero
+        end if
+
+        ! The <w'r_t'>, <w'thl'>, <w'sclr'> turbulent advection terms are
+        ! entirely implicit.  Set the RHS turbulent advection terms to 0
+        rhs_ta_wprtp(:,:) = zero
+        rhs_ta_wpthlp(:,:) = zero
+        rhs_ta_wpsclrp(:,:,:) = zero
+
+        if ( l_predict_upwp_vpwp ) then
+
+          ! Predict <u> and <u'w'>, as well as <v> and <v'w'>.
+          ! These terms are equal to the <w'r_t'> terms as well in this case
+          lhs_ta_wpup(:,:,:) = lhs_ta_wprtp(:,:,:)
+          lhs_ta_wpvp(:,:,:) = lhs_ta_wprtp(:,:,:)
+
+          ! The <w'u'> and <w'v'> turbulent advection terms are entirely
+          ! implicit.  Set the RHS turbulent advection terms to 0
+          rhs_ta_wpup(:,:) = zero
+          rhs_ta_wpvp(:,:) = zero
+
+        endif
+
+      endif ! iiPDF_type
+
+    endif ! l_explicit_turbulent_adv_xpyp
+
+    if ( stats%l_sample ) then
+      !$acc update host( coef_wp2rtp_implicit, term_wp2rtp_explicit, &
+      !$acc              coef_wp2thlp_implicit, term_wp2thlp_explicit )
+      call stats_update( "coef_wp2rtp_implicit", coef_wp2rtp_implicit, stats )
+      call stats_update( "term_wp2rtp_explicit", term_wp2rtp_explicit, stats )
+      call stats_update( "coef_wp2thlp_implicit", coef_wp2thlp_implicit, stats )
+      call stats_update( "term_wp2thlp_explicit", term_wp2thlp_explicit, stats )
+    end if
+
+    !$acc exit data delete( coef_wp2rtp_implicit, term_wp2rtp_explicit, coef_wp2rtp_implicit_zm, &
+    !$acc                 term_wp2rtp_explicit_zm, coef_wp2thlp_implicit, term_wp2thlp_explicit, &
+    !$acc                 coef_wp2thlp_implicit_zm, term_wp2thlp_explicit_zm, &
+    !$acc                 sgn_t_vel_wprtp, sgn_t_vel_wpthlp, &
+    !$acc                 a1_coef, a1_coef_zt )
+
+    !$acc exit data if( sclr_dim > 0 ) &
+    !$acc            delete( term_wp2sclrp_explicit, term_wp2sclrp_explicit_zm, sgn_t_vel_wpsclrp )
+
+  end subroutine calc_xm_wpxp_ta_terms
+
+  !==========================================================================================
+  subroutine solve_xm_wpxp_with_single_lhs( nzm, nzt, ngrdcol, sclr_dim, sclr_tol, gr, dt, &
+                                            l_iter, nrhs, &
+                                            wm_zt, wp2, invrs_tau_C6_zm, tau_max_zm, &
+                                            rtpthvp, rtm_forcing, wprtp_forcing, thlpthvp, &
+                                            thlm_forcing, wpthlp_forcing, rho_ds_zm, &
+                                            rho_ds_zt, invrs_rho_ds_zm, invrs_rho_ds_zt, &
+                                            thv_ds_zm, rtp2, thlp2, l_implemented, &
+                                            sclrpthvp, sclrm_forcing, sclrp2, um_forcing, &
+                                            vm_forcing, ug, vg, uprcp, vprcp, rc_coef_zm, fcor, &
+                                            fcor_y, up2, vp2, &
+                                            low_lev_effect, high_lev_effect, &
+                                            C6rt_Skw_fnc, C6thl_Skw_fnc, C7_Skw_fnc, &
+                                            lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm, &
+                                            lhs_ta_wpxp, &
+                                            rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpup, &
+                                            rhs_ta_wpvp, rhs_ta_wpsclrp, &
+                                            lhs_tp, lhs_ta_xm, lhs_ac_pr2, lhs_pr1_wprtp, &
+                                            lhs_pr1_wpthlp, lhs_pr1_wpsclrp, &
+                                            C_uu_shr, &
+                                            penta_solve_method, &
+                                            tridiag_solve_method, &
+                                            fill_holes_type, &
+                                            l_predict_upwp_vpwp, &
+                                            l_ho_nontrad_coriolis, &
+                                            l_ho_trad_coriolis, &
+                                            l_diffuse_rtm_and_thlm, &
+                                            l_upwind_xm_ma, &
+                                            l_tke_aniso, &
+                                            l_enable_relaxed_clipping, &
+                                            l_perturbed_wind, &
+                                              l_mono_flux_lim_thlm, &
+                                              l_mono_flux_lim_rtm, &
+                                              l_mono_flux_lim_um, &
+                                              l_mono_flux_lim_vm, &
+                                              l_mono_flux_lim_spikefix, &
+                                              wprtp_cl_num,                                        &
+                                              wpthlp_cl_num, upwp_cl_num, vpwp_cl_num,            &
+                                              stats,         &
+                                              rtm, wprtp, thlm, wpthlp, &
+                                            sclrm, wpsclrp, um, upwp, vm, vpwp, &
+                                            um_pert, vm_pert, upwp_pert, vpwp_pert, err_info )
+    !
+    ! Description: This subroutine solves all xm_wpxp when all the LHS matrices are equal.
+    !              The LHS matrices being equivalent allows for only a single solve, rather
+    !              than a seperate solve for each field.
+    !----------------------------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid,     & ! Type
+        ddzt,     & ! Procedure(s)
+        zm2zt2zm, &
+        zt2zm2zt
+
+    use error_code, only: &
+        clubb_at_least_debug_level_api,  & ! Procedure
+        clubb_fatal_error              ! Constants
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    use constants_clubb, only: &
+        fstderr, &  ! Constant
+        rt_tol, &
+        thl_tol, &
+        w_tol, &
+        w_tol_sqd, &
+        thl_tol_mfl, &
+        rt_tol_mfl, &
+        zero, &
+        one, &
+        ep1
+
+    use model_flags, only: &
+        penta_bicgstab
+
+    use err_info_type_module, only: &
+      err_info_type     ! Type
+
+    implicit none
+
+    ! ------------------- Input Variables -------------------
+    integer, intent(in) :: &
+      nzm,      & ! Number of momentum vertical levels
+      nzt,      & ! Number of thermodynamic vertical levels
+      ngrdcol,  & ! Number of grid columns
+      sclr_dim    ! Number of passive scalars
+
+    real( kind = core_rknd ), intent(in), dimension(sclr_dim) :: &
+      sclr_tol          ! Threshold(s) on the passive scalars  [units vary]
+
+    type (grid), intent(in) :: &
+      gr
+
+    real( kind = core_rknd ), intent(in) :: &
+      dt                 ! Timestep                                 [s]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt) :: &
+      wm_zt,           & ! w wind component on thermodynamic levels [m/s]
+      rtm_forcing,     & ! r_t forcing (thermodynamic levels)       [(kg/kg)/s]
+      thlm_forcing,    & ! th_l forcing (thermodynamic levels)      [K/s]
+      rho_ds_zt,       & ! Dry, static density on thermo. levels    [kg/m^3]
+      invrs_rho_ds_zt    ! Inv. dry, static density @ thermo. levs. [m^3/kg]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm) :: &
+      wp2,             & ! w'^2 (momentum levels)                   [m^2/s^2]
+      invrs_tau_C6_zm, & ! Inverse tau on momentum levels applied to C6 term [1/s]
+      tau_max_zm,      & ! Max. allowable eddy dissipation time scale on m-levs [s]
+      rtpthvp,         & ! r_t'th_v' (momentum levels)              [(kg/kg) K]
+      wprtp_forcing,   & ! <w'r_t'> forcing (momentum levels)       [(kg/kg)/s^2]
+      thlpthvp,        & ! th_l'th_v' (momentum levels)             [K^2]
+      wpthlp_forcing,  & ! <w'th_l'> forcing (momentum levels)      [K/s^2]
+      rho_ds_zm,       & ! Dry, static density on momentum levels   [kg/m^3]
+      invrs_rho_ds_zm, & ! Inv. dry, static density @ moment. levs. [m^3/kg]
+      thv_ds_zm,       & ! Dry, base-state theta_v on moment. levs. [K]
+      rtp2,            & ! r_t'^2 (momentum levels)                 [(kg/kg)^2]
+      thlp2              ! th_l'^2 (momentum levels)                [K^2]
+
+    logical, intent(in) :: &
+      l_implemented, &      ! True if CLUBB is being implemented and run in a host model
+      l_iter
+
+    ! Additional variables for passive scalars
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt,sclr_dim) :: &
+      sclrm_forcing    ! sclrm forcing (thermodynamic levels)  [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm,sclr_dim) :: &
+      sclrpthvp,     & ! <sclr' th_v'> (momentum levels)       [Units vary]
+      sclrp2           ! For clipping Vince Larson             [Units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      um_forcing, & ! <u> forcing term (thermodynamic levels)      [m/s^2]
+      vm_forcing, & ! <v> forcing term (thermodynamic levels)      [m/s^2]
+      ug,         & ! <u> geostrophic wind (thermodynamic levels)  [m/s]
+      vg            ! <v> geostrophic wind (thermodynamic levels)  [m/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      uprcp,       & ! < u' r_c' >                               [(m kg)/(s kg)]
+      vprcp,       & ! < v' r_c' >                               [(m kg)/(s kg)]
+      rc_coef_zm     ! Coefficient on X'r_c' in X'th_v' equation [K/(kg/kg)]
+
+    real( kind = core_rknd ), dimension(ngrdcol), intent(in) ::  &
+      fcor,        & ! Traditional Coriolis parameter               [s^-1]
+                     ! Vertical planetary vorticity.   Proportional to sin(latitude)
+      fcor_y         ! Nontraditional Coriolis parameter            [s^-1]
+                     ! Meridional planetary vorticity. Proportional to cos(latitude)
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      up2,    & ! Variance of the u wind component             [m^2/s^2]
+      vp2       ! Variance of the v wind component             [m^2/s^2]
+
+    ! LHS/RHS terms
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzt), intent(in) :: &
+      lhs_diff_zt,  & ! Diffusion term for w'x'
+      lhs_ma_zt       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_diff_zm,  & ! Diffusion term for w'x'
+      lhs_ma_zm       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_ta_wpxp    ! w'r_t' turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      rhs_ta_wprtp,  & ! w'r_t' turbulent advection contributions to rhs
+      rhs_ta_wpthlp, & ! w'thl' turbulent advection contributions to rhs
+      rhs_ta_wpup,   & ! w'u' turbulent advection contributions to rhs
+      rhs_ta_wpvp      ! w'v' turbulent advection contributions to rhs
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim), intent(in) :: &
+      rhs_ta_wpsclrp    ! w'sclr' turbulent advection contributions to rhs
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm), intent(in) :: &
+      lhs_tp        ! Turbulent production terms of w'x'
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt), intent(in) :: &
+      lhs_ta_xm     ! Turbulent advection terms of xm
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      lhs_ac_pr2,     & ! Accumulation of w'x' and w'x' pressure term 2
+      lhs_pr1_wprtp,  & ! Pressure term 1 for w'r_t' for all grid levels
+      lhs_pr1_wpthlp, & ! Pressure term 1 for w'thl' for all grid levels
+      lhs_pr1_wpsclrp   ! Pressure term 1 for w'sclr' for all grid levels
+
+    ! Variables used as part of the monotonic turbulent advection scheme.
+    ! Find the lowermost and uppermost grid levels that can have an effect
+    ! on the central thermodynamic level during the course of a time step,
+    ! due to the effects of turbulent advection only.
+    integer, dimension(ngrdcol,nzt), intent(in) :: &
+      low_lev_effect, & ! Index of the lowest level that has an effect.
+      high_lev_effect   ! Index of the highest level that has an effect.
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      C6rt_Skw_fnc, C6thl_Skw_fnc, C7_Skw_fnc
+
+    integer, intent(in) :: &
+      nrhs         ! Number of RHS vectors
+
+    real( kind = core_rknd ), dimension(ngrdcol), intent(in) :: &
+      C_uu_shr    ! CLUBB tunable parameter C_uu_shr
+
+    integer, intent(in) :: &
+      penta_solve_method,   & ! Method to solve then penta-diagonal system
+      tridiag_solve_method, & ! Specifier for method to solve tridiagonal systems,
+                              ! used for monotonic flux limiter
+      fill_holes_type         ! Specifier for which hole filling method to use
+
+    logical, intent(in) :: &
+      l_predict_upwp_vpwp,       & ! Flag to predict <u'w'> and <v'w'> along
+                                   ! with <u> and <v> alongside the advancement
+                                   ! of <rt>, <w'rt'>, <thl>, <wpthlp>, <sclr>,
+                                   ! and <w'sclr'> in subroutine advance_xm_wpxp.
+                                   ! Otherwise, <u'w'> and <v'w'> are still
+                                   ! approximated by eddy diffusivity when <u>
+                                   ! and <v> are advanced in subroutine
+                                   ! advance_windm_edsclrm.
+      l_ho_nontrad_coriolis,     & ! Flag to implement the nontraditional Coriolis terms in the
+                                   ! prognostic equations of <w'w'>, <u'w'>, and <u'u'>.
+      l_ho_trad_coriolis,        & ! Flag to implement the traditional Coriolis terms in the
+                                   ! prognostic equations of <v'w'> and <u'w'>.
+      l_diffuse_rtm_and_thlm,    & ! This flag determines whether or not we want
+                                   ! CLUBB to do diffusion on rtm and thlm
+      l_upwind_xm_ma,            & ! This flag determines whether we want to use
+                                   ! an upwind differencing approximation rather
+                                   ! than a centered differencing for turbulent
+                                   ! or mean advection terms. It affects rtm,
+                                   ! thlm, sclrm, um and vm.
+      l_tke_aniso,               & ! For anisotropic turbulent kinetic energy,
+                                   ! i.e. TKE = 1/2 (u'^2 + v'^2 + w'^2)
+      l_enable_relaxed_clipping, & ! Flag to relax clipping on wpxp in
+                                   ! xm_wpxp_clipping_and_stats
+      l_perturbed_wind,          & ! Whether perturbed winds are being solved
+      l_mono_flux_lim_thlm,      & ! Flag to turn on monotonic flux limiter for thlm
+      l_mono_flux_lim_rtm,       & ! Flag to turn on monotonic flux limiter for rtm
+      l_mono_flux_lim_um,        & ! Flag to turn on monotonic flux limiter for um
+      l_mono_flux_lim_vm,        & ! Flag to turn on monotonic flux limiter for vm
+      l_mono_flux_lim_spikefix     ! Flag to implement monotonic flux limiter code that
+                                   ! eliminates spurious drying tendencies at model top
+
+    integer, intent(inout) :: &
+      wprtp_cl_num, &
+      wpthlp_cl_num, &
+      upwp_cl_num, &
+      vpwp_cl_num
+
+    type(stats_type), intent(inout) :: &
+      stats
+
+    ! ------------------- Input/Output Variables -------------------
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt) :: &
+      rtm,       & ! r_t  (total water mixing ratio)           [kg/kg]
+      thlm         ! th_l (liquid water potential temperature) [K]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm) :: &
+      wprtp,     & ! w'r_t'                                    [(kg/kg) m/s]
+      wpthlp       ! w'th_l'                                   [K m/s]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt,sclr_dim) :: &
+      sclrm   !                                     [Units vary]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm,sclr_dim) :: &
+      wpsclrp !                                     [Units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt) ::  &
+      um,   & ! <u>:  mean west-east horiz. velocity (thermo. levs.)   [m/s]
+      vm      ! <v>:  mean south-north horiz. velocity (thermo. levs.) [m/s]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm) :: &
+      upwp, & ! <u'w'>:  momentum flux (momentum levels)               [m^2/s^2]
+      vpwp    ! <v'w'>:  momentum flux (momentum levels)               [m^2/s^2]
+
+    ! Variables used to track perturbed version of winds.
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(inout) :: &
+      um_pert,   & ! perturbed <u>    [m/s]
+      vm_pert      ! perturbed <v>    [m/s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(inout) :: &
+      upwp_pert, & ! perturbed <u'w'> [m^2/s^2]
+      vpwp_pert    ! perturbed <v'w'> [m^2/s^2]
+
+    type(err_info_type), intent(inout) :: &
+      err_info      ! err_info struct containing err_code and err_header
+
+    ! ------------------- Local Variables -------------------
+
+    real( kind = core_rknd ), dimension(nsup+nsub+1,ngrdcol,2*nzm-1) :: &
+      lhs  ! Implicit contributions to wpxp/xm (band diag. matrix) (LAPACK)
+
+    ! Additional variables for passive scalars
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim) :: &
+      wpsclrp_forcing    ! <w'sclr'> forcing (momentum levels)  [m/s{un vary}]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      um_tndcy,     & ! <u> forcing term + coriolis (thermo levs)        [m/s^2]
+      vm_tndcy        ! <v> forcing term + coriolis (thermo levs)        [m/s^2]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      upwp_forcing, & ! <u'w'> extra RHS pressure term (mom levs)        [m^2/s^3]
+      vpwp_forcing, & ! <v'w'> extra RHS pressure term (mom levs)        [m^2/s^3]
+      upthvp,       & ! <u'thv'> (momentum levels)                       [m/s K]
+      vpthvp,       & ! <v'thv'> (momentum levels)                       [m/s K]
+      upthlp,       & ! eastward horz turb flux of theta_l (mom levs)    [m/s K]
+      vpthlp,       & ! northward horz turb flux of theta_l (mom levs)   [m/s K]
+      uprtp,        & ! eastward horz turb flux of tot water (mom levs)  [m/s kg/kg]
+      vprtp,        & ! northward horz turb flux of tot water (mom levs) [m/s kg/kg]
+      tau_C6_zm       ! Time-scale tau on momentum levels applied to C6 term [s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      upwp_forcing_pert, & ! perturbed extra RHS term (mom levs)         [m^2/s^3]
+      vpwp_forcing_pert, & ! perturbed extra RHS term (mom levs)         [m^2/s^3]
+      upthvp_pert,       & ! perturbed <u'thv'> (momentum levels)        [m/s K]
+      vpthvp_pert,       & ! perturbed <v'thv'> (momentum levels)        [m/s K]
+      upthlp_pert,       & ! perturbed horz flux of theta_l (mom levs)   [m/s K]
+      vpthlp_pert,       & ! perturbed horz flux of theta_l (mom levs)   [m/s K]
+      uprtp_pert,        & ! perturbed horz flux of tot water (mom levs) [m/s kg/kg]
+      vprtp_pert           ! perturbed horz flux of tot water (mom levs) [m/s kg/kg]
+
+    real( kind = core_rknd ), dimension(ngrdcol,2*nzm-1,nrhs) :: &
+      rhs,        & ! Right-hand sides of band diag. matrix. (LAPACK)
+      rhs_save,   & ! Saved Right-hand sides of band diag. matrix. (LAPACK)
+      solution,   & ! solution vectors of band diag. matrix. (LAPACK)
+      old_solution  ! previous solutions
+
+    ! Constant parameters as a function of Skw.
+
+    real( kind = core_rknd ), dimension(ngrdcol) :: rcond
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      zeros_vector, &
+      ddzt_um, &
+      ddzt_vm, &
+      ddzt_um_pert, &
+      ddzt_vm_pert, &
+      upthvp_tmp, &
+      vpthvp_tmp
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      um_smth, &
+      vm_smth
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      tmp_zt
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      tmp_zm
+
+    integer :: i, k, j, n, sclr
+
+    ! ------------------- Begin Code -------------------
+
+    !$acc enter data create( lhs, um_tndcy, vm_tndcy, upwp_forcing, &
+    !$acc                 vpwp_forcing, upthvp, vpthvp, upthlp, vpthlp, uprtp, vprtp, &
+    !$acc                 tau_C6_zm, upwp_forcing_pert, vpwp_forcing_pert, upthvp_pert, &
+    !$acc                 vpthvp_pert, upthlp_pert, vpthlp_pert, uprtp_pert, vprtp_pert, &
+    !$acc                 rhs, rhs_save, solution, old_solution, rcond, zeros_vector, &
+    !$acc                 ddzt_um, ddzt_vm, ddzt_um_pert, ddzt_vm_pert, upthvp_tmp, vpthvp_tmp, &
+    !$acc                 um_smth, vm_smth )
+
+    !$acc enter data if( sclr_dim > 0 ) create( wpsclrp_forcing )
+
+    ! This is initialized solely for the purpose of avoiding a compiler
+    ! warning about uninitialized variables.
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzm
+      do i = 1, ngrdcol
+        zeros_vector(i,k) = zero
+      end do
+    end do
+    !$acc end parallel loop
+
+    ! Simple case, where the new PDF is
+    ! used, l_explicit_turbulent_adv_wpxp is enabled.
+
+    ! Create the lhs once
+    call xm_wpxp_lhs( nzm, nzt, ngrdcol, l_iter, dt,                                  & ! In
+                      l_implemented, lhs_diff_zm, lhs_diff_zt,                        & ! In
+                      lhs_ma_zm, lhs_ma_zt, lhs_ta_wpxp, lhs_ta_xm,                   & ! In
+                      lhs_tp, lhs_pr1_wprtp, lhs_ac_pr2,                              & ! In
+                      l_diffuse_rtm_and_thlm,                                         & ! In
+                      lhs )                                                             ! Out
+
+    ! Compute the explicit portion of the r_t and w'r_t' equations.
+    ! Build the right-hand side vector.
+    call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_rtm, l_iter, dt,         & ! In
+                      rtm, wprtp, rtm_forcing, wprtp_forcing, C7_Skw_fnc,     & ! In
+                      rtpthvp, rhs_ta_wprtp, thv_ds_zm,                       & ! In
+                      lhs_pr1_wprtp, lhs_ta_wpxp,                             & ! In
+                      stats,                                                  & ! InOut
+                      rhs(:,:,1) )                                              ! Out
+
+    ! Compute the explicit portion of the th_l and w'th_l' equations.
+    ! Build the right-hand side vector.
+    call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_thlm, l_iter, dt,           & ! In
+                      thlm, wpthlp, thlm_forcing, wpthlp_forcing, C7_Skw_fnc,    & ! In
+                      thlpthvp, rhs_ta_wpthlp, thv_ds_zm,                        & ! In
+                      lhs_pr1_wpthlp, lhs_ta_wpxp,                               & ! In
+                      stats,                                                     & ! InOut
+                      rhs(:,:,2) )                                                 ! Out
+
+! ---> h1g, 2010-06-15
+! scalar transport, e.g, droplet and ice number concentration
+! are handled in  " advance_sclrm_Nd_module.F90 "
+    do sclr = 1, sclr_dim, 1
+! <--- h1g, 2010-06-15
+
+      ! Set <w'sclr'> forcing to 0 unless unless testing the wpsclrp code
+      ! using wprtp or wpthlp (then use wprtp_forcing or wpthlp_forcing).
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          wpsclrp_forcing(i,k,sclr) = zero
+        end do
+      end do
+      !$acc end parallel loop
+
+      call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_scalar, l_iter, dt,                & ! In
+                        sclrm(:,:,sclr), wpsclrp(:,:,sclr), sclrm_forcing(:,:,sclr),      & ! In
+                        wpsclrp_forcing(:,:,sclr), C7_Skw_fnc,                            & ! In
+                        sclrpthvp(:,:,sclr), rhs_ta_wpsclrp(:,:,sclr), thv_ds_zm,         & ! In
+                        lhs_pr1_wpsclrp, lhs_ta_wpxp,                                     & ! In
+                        stats,                                                            & ! InOut
+                        rhs(:,:,2+sclr) )                                                   ! Out
+
+    end do
+
+    if ( l_predict_upwp_vpwp ) then
+
+      ! Predict <u> and <u'w'>, as well as <v> and <v'w'>.
+      ! Currently, this requires the ADG1 PDF with implicit turbulent advection.
+      ! l_explicit_turbulent_adv_wpxp = false
+      ! and ( iiPDF_type == iiPDF_ADG1 .or. iiPDF_type == iiPDF_new_hybrid )
+
+      ! Coriolis term for <u> and <v>
+      if ( .not. l_implemented ) then
+
+        ! Only compute the Coriolis term if the model is running on its own,
+        ! and is not part of a larger, host model.
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            um_tndcy(i,k) = um_forcing(i,k) - fcor(i) * ( vg(i,k) - vm(i,k) )
+            vm_tndcy(i,k) = vm_forcing(i,k) + fcor(i) * ( ug(i,k) - um(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+        if ( stats%l_sample ) then
+          !$acc update host( fcor, um_forcing, vm_forcing, vg, ug, vm, um )
+          ! um or vm term gf is completely explicit; call stat_update_var.
+          ! Geostrophic-forcing contribution to um tendency.
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              tmp_zt(i,k) = -fcor(i) * vg(i,k)
+            end do
+          end do
+          call stats_update( "um_gf", tmp_zt, stats )
+
+          ! Geostrophic-forcing contribution to vm tendency.
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              tmp_zt(i,k) = fcor(i) * ug(i,k)
+            end do
+          end do
+          call stats_update( "vm_gf", tmp_zt, stats )
+
+          ! um or vm term cf is completely explicit; call stat_update_var.
+          ! Coriolis-coupling contribution to um tendency.
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              tmp_zt(i,k) = fcor(i) * vm(i,k)
+            end do
+          end do
+          call stats_update( "um_cf", tmp_zt, stats )
+
+          ! Coriolis-coupling contribution to vm tendency.
+          do k = 1, nzt
+            do i = 1, ngrdcol
+              tmp_zt(i,k) = -fcor(i) * um(i,k)
+            end do
+          end do
+          call stats_update( "vm_cf", tmp_zt, stats )
+
+          ! um or vm forcing term
+          ! External forcing terms are explicit.
+          call stats_update( "um_f", um_forcing, stats )
+          call stats_update( "vm_f", vm_forcing, stats )
+        end if
+
+      else ! implemented in a host model
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            um_tndcy(i,k) = zero
+            vm_tndcy(i,k) = zero
+          end do
+        end do
+        !$acc end parallel loop
+
+      end if ! .not. l_implemented
+
+      ddzt_um = ddzt( nzm, nzt, ngrdcol, gr, um )
+      ddzt_vm = ddzt( nzm, nzt, ngrdcol, gr, vm )
+
+      ! Add "extra term" and optional Coriolis term for <u'w'> and <v'w'>.
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          upwp_forcing(i,k) = C_uu_shr(i) * wp2(i,k) * ddzt_um(i,k)
+          vpwp_forcing(i,k) = C_uu_shr(i) * wp2(i,k) * ddzt_vm(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      ! Add optional traditional Coriolis terms for <u'w'> and <v'w'>
+      ! Hing Ong, 19 July 2025
+      if ( l_ho_trad_coriolis ) then
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            upwp_forcing(i,k) = upwp_forcing(i,k) + fcor(i) * vpwp(i,k)
+            vpwp_forcing(i,k) = vpwp_forcing(i,k) - fcor(i) * upwp(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+
+      end if ! l_ho_trad_coriolis
+
+      ! Add optional nontraditional Coriolis term for <u'w'>
+      ! Hing Ong, 19 July 2025
+      if ( l_ho_nontrad_coriolis ) then
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            upwp_forcing(i,k) = upwp_forcing(i,k) + fcor_y(i) * ( up2(i,k) - wp2(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+      end if ! l_ho_nontrad_coriolis
+
+      if ( l_perturbed_wind ) then
+
+        ddzt_um_pert = ddzt( nzm, nzt, ngrdcol, gr, um_pert )
+        ddzt_vm_pert = ddzt( nzm, nzt, ngrdcol, gr, vm_pert )
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            upwp_forcing_pert(i,k) = C_uu_shr(i) * wp2(i,k) * ddzt_um_pert(i,k)
+            vpwp_forcing_pert(i,k) = C_uu_shr(i) * wp2(i,k) * ddzt_vm_pert(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+
+      endif ! l_perturbed_wind
+
+      if ( stats%l_sample ) then
+        !$acc update host( wp2, ddzt_um, ddzt_vm, C_uu_shr )
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            tmp_zm(i,k) = C_uu_shr(i) * wp2(i,k) * ddzt_um(i,k)
+          end do
+        end do
+        call stats_update( "upwp_pr4", tmp_zm, stats )
+
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            tmp_zm(i,k) = C_uu_shr(i) * wp2(i,k) * ddzt_vm(i,k)
+          end do
+        end do
+        call stats_update( "vpwp_pr4", tmp_zm, stats )
+
+        if ( l_ho_trad_coriolis ) then
+          !$acc update host( upwp, vpwp, fcor )
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              tmp_zm(i,k) = fcor(i) * vpwp(i,k)
+            end do
+          end do
+          call stats_update( "upwp_tct", tmp_zm, stats )
+
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              tmp_zm(i,k) = -fcor(i) * upwp(i,k)
+            end do
+          end do
+          call stats_update( "vpwp_tct", tmp_zm, stats )
+        end if
+
+        if ( l_ho_nontrad_coriolis ) then
+          !$acc update host( up2, wp2, fcor_y )
+          do k = 1, nzm
+            do i = 1, ngrdcol
+              tmp_zm(i,k) = fcor_y(i) * ( up2(i,k) - wp2(i,k) )
+            end do
+          end do
+          call stats_update( "upwp_nct", tmp_zm, stats )
+        end if
+      end if
+
+      ! need tau_C6_zm for these calls
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          tau_C6_zm(i,k) = min ( one / invrs_tau_C6_zm(i,k), tau_max_zm(i,k) )
+        end do
+      end do
+      !$acc end parallel loop
+
+      um_smth = zt2zm2zt( nzm, nzt, ngrdcol, gr, um )
+      vm_smth = zt2zm2zt( nzm, nzt, ngrdcol, gr, vm )
+
+      call diagnose_upxp( nzm, nzt, ngrdcol, gr, upwp, thlm, wpthlp, um_smth, & ! Intent(in)
+                          C6thl_Skw_fnc, tau_C6_zm, C7_Skw_fnc,               & ! Intent(in)
+                          upthlp )                                              ! Intent(out)
+
+      call diagnose_upxp( nzm, nzt, ngrdcol, gr, upwp, rtm, wprtp, um_smth, & ! Intent(in)
+                          C6rt_Skw_fnc, tau_C6_zm, C7_Skw_fnc,              & ! Intent(in)
+                          uprtp )                                             ! Intent(out)
+
+      call diagnose_upxp( nzm, nzt, ngrdcol, gr, vpwp, thlm, wpthlp, vm_smth, & ! Intent(in)
+                          C6thl_Skw_fnc, tau_C6_zm, C7_Skw_fnc,               & ! Intent(in)
+                          vpthlp )                                             ! Intent(out)
+
+      call diagnose_upxp( nzm, nzt, ngrdcol, gr, vpwp, rtm, wprtp, vm_smth, & ! Intent(in)
+                          C6rt_Skw_fnc, tau_C6_zm, C7_Skw_fnc,              & ! Intent(in)
+                          vprtp )                                            ! Intent(out)
+
+      if ( l_perturbed_wind ) then
+
+         call diagnose_upxp( nzm, nzt, ngrdcol, gr, upwp_pert, thlm, wpthlp, um_pert, & ! In
+                             C6thl_Skw_fnc, tau_C6_zm, C7_Skw_fnc,                    & ! In
+                             upthlp_pert )                                              ! Out
+
+         call diagnose_upxp( nzm, nzt, ngrdcol, gr, upwp_pert, rtm, wprtp, um_pert, & ! In
+                             C6rt_Skw_fnc, tau_C6_zm, C7_Skw_fnc,                   & ! In
+                             uprtp_pert )                                             ! Out
+
+         call diagnose_upxp( nzm, nzt, ngrdcol, gr, vpwp_pert, thlm, wpthlp, vm_pert, & ! In
+                             C6thl_Skw_fnc, tau_C6_zm, C7_Skw_fnc,                    & ! In
+                             vpthlp_pert )                                              ! Out
+
+         call diagnose_upxp( nzm, nzt, ngrdcol, gr, vpwp_pert, rtm, wprtp, vm_pert, & ! In
+                             C6rt_Skw_fnc, tau_C6_zm, C7_Skw_fnc,                   & ! In
+                             vprtp_pert )                                             ! Out
+
+      endif ! l_perturbed_wind
+
+      ! Use a crude approximation for buoyancy terms <u'thv'> and <v'thv'>.
+      !upthvp = upwp * wpthvp / max( wp2, w_tol_sqd )
+      !vpthvp = vpwp * wpthvp / max( wp2, w_tol_sqd )
+      !upthvp = 0.3_core_rknd * ( upthlp + 200.0_core_rknd * uprtp ) &
+      !         + 200._core_rknd * sign( one, upwp) * sqrt( up2 * rcm**2 )
+      !vpthvp = 0.3_core_rknd * ( vpthlp + 200.0_core_rknd * vprtp ) &
+      !         + 200._core_rknd * sign( one, vpwp ) * sqrt( vp2 * rcm**2 )
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          upthvp_tmp(i,k) = upthlp(i,k) + ep1 * thv_ds_zm(i,k) * uprtp(i,k) &
+                        + rc_coef_zm(i,k) * uprcp(i,k)
+
+          vpthvp_tmp(i,k) = vpthlp(i,k) + ep1 * thv_ds_zm(i,k) * vprtp(i,k) &
+                        + rc_coef_zm(i,k) * vprcp(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      upthvp = zm2zt2zm( nzm, nzt, ngrdcol, gr, upthvp_tmp )
+      vpthvp = zm2zt2zm( nzm, nzt, ngrdcol, gr, vpthvp_tmp )
+
+      if ( l_perturbed_wind ) then
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            upthvp_pert(i,k) = upthlp_pert(i,k) &
+                               + ep1 * thv_ds_zm(i,k) * uprtp_pert(i,k) &
+                               + rc_coef_zm(i,k) * uprcp(i,k)
+            vpthvp_pert(i,k) = vpthlp_pert(i,k) &
+                               + ep1 * thv_ds_zm(i,k) * vprtp_pert(i,k) &
+                               + rc_coef_zm(i,k) * vprcp(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+
+      endif ! l_perturbed_wind
+
+      if ( stats%l_sample ) then
+        !$acc update host( upthlp, uprtp, vpthlp, vprtp, upthvp, vpthvp )
+        call stats_update( "upthlp", upthlp, stats )
+        call stats_update( "uprtp", uprtp, stats )
+        call stats_update( "vpthlp", vpthlp, stats )
+        call stats_update( "vprtp", vprtp, stats )
+        call stats_update( "upthvp", upthvp, stats )
+        call stats_update( "vpthvp", vpthvp, stats )
+      end if
+
+      call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_um, l_iter, dt,       & ! In
+                        um, upwp, um_tndcy, upwp_forcing, C7_Skw_fnc,        & ! In
+                        upthvp, rhs_ta_wpup, thv_ds_zm,                      & ! In
+                        lhs_pr1_wprtp, lhs_ta_wpxp,                          & ! In
+                        stats,                                               & ! InOut
+                        rhs(:,:,3+sclr_dim) )                                  ! Out
+
+      call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_vm, l_iter, dt,       & ! In
+                        vm, vpwp, vm_tndcy, vpwp_forcing, C7_Skw_fnc,        & ! In
+                        vpthvp, rhs_ta_wpvp, thv_ds_zm,                      & ! In
+                        lhs_pr1_wprtp, lhs_ta_wpxp,                          & ! In
+                        stats,                                               & ! InOut
+                        rhs(:,:,4+sclr_dim) )                                  ! Out
+
+      if ( l_perturbed_wind ) then
+
+        call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_um, l_iter, dt, um_pert, & ! In
+                          upwp_pert, um_tndcy, upwp_forcing_pert, C7_Skw_fnc,     & ! In
+                          upthvp_pert, rhs_ta_wpup, thv_ds_zm,                    & ! In
+                          lhs_pr1_wprtp, lhs_ta_wpxp,                             & ! In
+                          stats,                                                  & ! InOut
+                          rhs(:,:,5+sclr_dim) )                                     ! Out
+
+        call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_vm, l_iter, dt, vm_pert, & ! In
+                          vpwp_pert, vm_tndcy, vpwp_forcing_pert, C7_Skw_fnc,     & ! In
+                          vpthvp_pert, rhs_ta_wpvp, thv_ds_zm,                    & ! In
+                          lhs_pr1_wprtp, lhs_ta_wpxp,                             & ! In
+                          stats,                                                  & ! InOut
+                          rhs(:,:,6+sclr_dim) )                                     ! Out
+
+      endif ! l_perturbed_wind
+
+    endif ! l_predict_upwp_vpwp
+
+    ! Save the value of rhs, which will be overwritten with the solution as
+    ! part of the solving routine.
+    !$acc parallel loop gang vector collapse(3) default(present)
+    do n = 1, nrhs
+      do k = 1, 2*nzm-1
+        do i = 1, ngrdcol
+          rhs_save(i,k,n) = rhs(i,k,n)
+        end do
+      end do
+    end do
+    !$acc end parallel loop
+
+    ! Use the previous solution as an initial guess for the bicgstab method
+    if ( penta_solve_method == penta_bicgstab ) then
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          old_solution(i,2*k,1) = rtm(i,k)
+          old_solution(i,2*k,2) = thlm(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          old_solution(i,2*k-1,1) = wprtp(i,k)
+          old_solution(i,2*k-1,2) = wpthlp(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(3) default(present)
+      do sclr = 1, sclr_dim
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            old_solution(i,2*k,2+sclr) = sclrm(i,k,sclr)
+          end do
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector collapse(3) default(present)
+      do sclr = 1, sclr_dim
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            old_solution(i,2*k-1,2+sclr) = wpsclrp(i,k,sclr)
+          end do
+        end do
+      end do
+      !$acc end parallel loop
+
+      if ( l_predict_upwp_vpwp ) then
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzt
+          do i = 1, ngrdcol
+            old_solution(i,2*k,3+sclr_dim) = um(i,k)
+            old_solution(i,2*k,4+sclr_dim) = vm(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            old_solution(i,2*k-1,3+sclr_dim) = upwp(i,k)
+            old_solution(i,2*k-1,4+sclr_dim) = vpwp(i,k)
+          end do
+        end do
+        !$acc end parallel loop
+      end if
+
+    end if
+
+    ! Solve for all fields
+    if ( stats%l_sample .and. (             &
+         var_on_stats_list( stats, "thlm_matrix_condt_num" ) .or.       &
+         var_on_stats_list( stats, "rtm_matrix_condt_num" ) ) ) then
+       call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                           penta_solve_method,     & ! Intent(in)
+                           l_implemented,           & ! Intent(in)
+                           old_solution,           & ! Intent(in)
+                           lhs, rhs, err_info,     & ! Intent(inout)
+                           solution, rcond )         ! Intent(out)
+    else
+      call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                          penta_solve_method,     & ! Intent(in)
+                          l_implemented,           & ! Intent(in)
+                          old_solution,           & ! Intent(in)
+                          lhs, rhs, err_info,     & ! Intent(inout)
+                          solution )                ! Intent(out)
+    end if
+
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr, *) err_info%err_header_global
+
+        !$acc update host( gr%zm, gr%zt, lhs, rhs_save )
+
+        write(fstderr,*) "xm & wpxp LU decomp. failed"
+        write(fstderr,*) "General xm and wpxp LHS"
+
+        do k = 1, nzm-1
+          do i = 1, ngrdcol
+            write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                             "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+            write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                             "LHS = ", lhs(1:nsup+nsub+1,i,2*k)
+          end do
+        end do ! k = 1, nzm-1
+        k = nzm
+        do i = 1, ngrdcol
+          write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                           "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+        end do
+
+        do j = 1, nrhs
+          if ( j == 1 ) then
+            write(fstderr,*) "rtm and wprtp RHS"
+          elseif ( j == 2 ) then
+            write(fstderr,*) "thlm and wpthlp RHS"
+          else ! j > 2
+            if ( sclr_dim > 0 ) then
+              if ( j <= 2+sclr_dim ) then
+                write(fstderr,*) "sclrm and wpsclrp RHS for sclr", j-2
+              end if ! j <= 2+sclr_dim )
+            end if ! sclr_dim > 0
+            if ( l_predict_upwp_vpwp ) then
+              if ( j == 3+sclr_dim ) then
+                write(fstderr,*) "um and upwp RHS"
+              elseif ( j == 4+sclr_dim ) then
+                write(fstderr,*) "vm and vpwp RHS"
+              end if
+            end if ! l_predict_upwp_vpwp
+          end if
+          do k = 1, nzm-1
+            do i = 1, ngrdcol
+              write(fstderr,*) "grid col = ", i, "zm level = ", k, &
+                               "height [m] = ", gr%zm(i,k), &
+                               "RHS = ", rhs_save(i,2*k-1,j)
+              write(fstderr,*) "grid col = ", i, "zt level = ", k, &
+                               "height [m] = ", gr%zt(i,k), &
+                               "RHS = ", rhs_save(i,2*k,j)
+            end do
+          end do ! k = 1, nzm-1
+          k = nzm
+          do i = 1, ngrdcol
+            write(fstderr,*) "grid col = ", i, "zm level = ", k, &
+                             "height [m] = ", gr%zm(i,k), &
+                             "RHS = ", rhs_save(i,2*k-1,j)
+          end do
+        end do ! j = 1, nrhs
+        return
+      end if
+    end if
+
+    call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+           gr, xm_wpxp_rtm, dt, wp2, rtp2, wm_zt,  &      ! Intent(in)
+           rtm_forcing, rho_ds_zm, rho_ds_zt, &           ! Intent(in)
+           invrs_rho_ds_zm, invrs_rho_ds_zt, &            ! Intent(in)
+           rt_tol**2, rt_tol, rcond, &                    ! Intent(in)
+           low_lev_effect, high_lev_effect, &             ! Intent(in)
+           lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp, &           ! Intent(in)
+           lhs_diff_zm, C7_Skw_fnc, &                     ! Intent(in)
+           lhs_tp, lhs_ta_xm, lhs_pr1_wprtp, &            ! Intent(in)
+           l_implemented, solution(:,:,1),  &             ! Intent(in)
+           tridiag_solve_method, &                        ! Intent(in)
+           fill_holes_type, &                             ! Intent(in)
+           l_upwind_xm_ma, &                              ! Intent(in)
+           l_tke_aniso, &                                 ! Intent(in)
+           l_enable_relaxed_clipping, &                   ! Intent(in)
+           l_mono_flux_lim_thlm, &                        ! Intent(in)
+           l_mono_flux_lim_rtm, &                         ! Intent(in)
+           l_mono_flux_lim_um, &                          ! Intent(in)
+           l_mono_flux_lim_vm, &                          ! Intent(in)
+           l_mono_flux_lim_spikefix, &                    ! Intent(in)
+           stats,         &
+           rtm, rt_tol_mfl, wprtp, err_info,              & ! Intent(inout)
+           wpxp_cl_num = wprtp_cl_num )
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+       if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          write(fstderr,*) "rtm monotonic flux limiter:  tridiag failed"
+          return
+       end if
+    end if
+
+    call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+           gr, xm_wpxp_thlm, dt, wp2, thlp2, wm_zt, &     ! Intent(in)
+           thlm_forcing, rho_ds_zm, rho_ds_zt, &          ! Intent(in)
+           invrs_rho_ds_zm, invrs_rho_ds_zt, &            ! Intent(in)
+           thl_tol**2, thl_tol, rcond, &                  ! Intent(in)
+           low_lev_effect, high_lev_effect, &             ! Intent(in)
+           lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp, &           ! Intent(in)
+           lhs_diff_zm, C7_Skw_fnc, &                     ! Intent(in)
+           lhs_tp, lhs_ta_xm, lhs_pr1_wprtp, &            ! Intent(in)
+           l_implemented, solution(:,:,2),  &             ! Intent(in)
+           tridiag_solve_method, &                        ! Intent(in)
+           fill_holes_type, &                             ! Intent(in)
+           l_upwind_xm_ma, &                              ! Intent(in)
+           l_tke_aniso, &                                 ! Intent(in)
+           l_enable_relaxed_clipping, &                   ! Intent(in)
+           l_mono_flux_lim_thlm, &                        ! Intent(in)
+           l_mono_flux_lim_rtm, &                         ! Intent(in)
+           l_mono_flux_lim_um, &                          ! Intent(in)
+           l_mono_flux_lim_vm, &                          ! Intent(in)
+           l_mono_flux_lim_spikefix, &                    ! Intent(in)
+           stats,         &
+           thlm, thl_tol_mfl, wpthlp, err_info,           & ! Intent(inout)
+           wpxp_cl_num = wpthlp_cl_num )
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+       if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          write(fstderr,*) "thlm monotonic flux limiter:  tridiag failed"
+          return
+       end if
+    end if
+
+! ---> h1g, 2010-06-15
+! scalar transport, e.g, droplet and ice number concentration
+! are handled in  " advance_sclrm_Nd_module.F90 "
+    do sclr = 1, sclr_dim, 1
+! <--- h1g, 2010-06-15
+      call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, &          ! Intent(in)
+             gr, xm_wpxp_scalar, dt, wp2, sclrp2(:,:,sclr), wm_zt, & ! Intent(in)
+             sclrm_forcing(:,:,sclr), &                              ! Intent(in)
+             rho_ds_zm, rho_ds_zt, &                                 ! Intent(in)
+             invrs_rho_ds_zm, invrs_rho_ds_zt, &                     ! Intent(in)
+             sclr_tol(sclr)**2, sclr_tol(sclr), rcond, &             ! Intent(in)
+             low_lev_effect, high_lev_effect, &                      ! Intent(in)
+             lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp, &                    ! Intent(in)
+             lhs_diff_zm, C7_Skw_fnc, &                              ! Intent(in)
+             lhs_tp, lhs_ta_xm, lhs_pr1_wprtp, &                     ! Intent(in)
+             l_implemented, solution(:,:,2+sclr),  &                 ! Intent(in)
+             tridiag_solve_method, &                                 ! Intent(in)
+             fill_holes_type, &                                      ! Intent(in)
+             l_upwind_xm_ma, &                                       ! Intent(in)
+             l_tke_aniso, &                                          ! Intent(in)
+             l_enable_relaxed_clipping, &                            ! Intent(in)
+             l_mono_flux_lim_thlm, &                                 ! Intent(in)
+             l_mono_flux_lim_rtm, &                                  ! Intent(in)
+             l_mono_flux_lim_um, &                                   ! Intent(in)
+             l_mono_flux_lim_vm, &                                   ! Intent(in)
+             l_mono_flux_lim_spikefix, &                             ! Intent(in)
+             stats,         &
+             sclrm(:,:,sclr), sclr_tol(sclr), wpsclrp(:,:,sclr), err_info ) ! Intent(inout)
+
+      if ( clubb_at_least_debug_level_api( 0 ) ) then
+         if ( any(err_info%err_code == clubb_fatal_error) ) then
+            write(fstderr, *) err_info%err_header_global
+            write(fstderr,*) "sclrm # ", sclr, "monotonic flux limiter: tridiag failed"
+            return
+         end if
+      end if
+
+    end do ! 1..sclr_dim
+
+    if ( l_predict_upwp_vpwp ) then
+
+      ! Predict <u> and <u'w'>, as well as <v> and <v'w'>.
+      call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+            gr, xm_wpxp_um, dt, wp2, up2, wm_zt,          & ! Intent(in)
+            um_tndcy, rho_ds_zm, rho_ds_zt,               & ! Intent(in)
+            invrs_rho_ds_zm, invrs_rho_ds_zt,             & ! Intent(in)
+            w_tol_sqd, w_tol, rcond,                      & ! Intent(in)
+            low_lev_effect, high_lev_effect,              & ! Intent(in)
+            lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp,            & ! Intent(in)
+            lhs_diff_zm, C7_Skw_fnc,                      & ! Intent(in)
+            lhs_tp, lhs_ta_xm, lhs_pr1_wprtp,             & ! Intent(in)
+            l_implemented, solution(:,:,3+sclr_dim),      & ! Intent(in)
+            tridiag_solve_method,                         & ! Intent(in)
+            fill_holes_type,                              & ! Intent(in)
+            l_upwind_xm_ma,                               & ! Intent(in)
+            l_tke_aniso,                                  & ! Intent(in)
+            l_enable_relaxed_clipping,                    & ! Intent(in)
+            l_mono_flux_lim_thlm,                         & ! Intent(in)
+            l_mono_flux_lim_rtm,                          & ! Intent(in)
+            l_mono_flux_lim_um,                           & ! Intent(in)
+            l_mono_flux_lim_vm,                           & ! Intent(in)
+            l_mono_flux_lim_spikefix,                     & ! Intent(in)
+            stats,         &
+            um, w_tol, upwp, err_info,                    & ! Intent(inout)
+            wpxp_cl_num = upwp_cl_num )
+
+      if ( clubb_at_least_debug_level_api( 0 ) ) then
+        if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          write(fstderr,*) "um monotonic flux limiter:  tridiag failed"
+          return
+        end if
+      end if
+
+      call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+            gr, xm_wpxp_vm, dt, wp2, vp2, wm_zt,          & ! Intent(in)
+            vm_tndcy, rho_ds_zm, rho_ds_zt,               & ! Intent(in)
+            invrs_rho_ds_zm, invrs_rho_ds_zt,             & ! Intent(in)
+            w_tol_sqd, w_tol, rcond,                      & ! Intent(in)
+            low_lev_effect, high_lev_effect,              & ! Intent(in)
+            lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp,            & ! Intent(in)
+            lhs_diff_zm, C7_Skw_fnc,                      & ! Intent(in)
+            lhs_tp, lhs_ta_xm, lhs_pr1_wprtp,             & ! Intent(in)
+            l_implemented, solution(:,:,4+sclr_dim),      & ! Intent(in)
+            tridiag_solve_method,                         & ! Intent(in)
+            fill_holes_type,                              & ! Intent(in)
+            l_upwind_xm_ma,                               & ! Intent(in)
+            l_tke_aniso,                                  & ! Intent(in)
+            l_enable_relaxed_clipping,                    & ! Intent(in)
+            l_mono_flux_lim_thlm,                         & ! Intent(in)
+            l_mono_flux_lim_rtm,                          & ! Intent(in)
+            l_mono_flux_lim_um,                           & ! Intent(in)
+            l_mono_flux_lim_vm,                           & ! Intent(in)
+            l_mono_flux_lim_spikefix,                     & ! Intent(in)
+            stats,         &
+            vm, w_tol, vpwp, err_info,                    & ! Intent(inout)
+            wpxp_cl_num = vpwp_cl_num )
+
+      if ( clubb_at_least_debug_level_api( 0 ) ) then
+        if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          write(fstderr,*) "vm monotonic flux limiter:  tridiag failed"
+          return
+        end if
+      end if
+
+      if ( l_perturbed_wind ) then
+
+         call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+               gr, xm_wpxp_um, dt, wp2, up2, wm_zt,          & ! Intent(in)
+               um_tndcy, rho_ds_zm, rho_ds_zt,               & ! Intent(in)
+               invrs_rho_ds_zm, invrs_rho_ds_zt,             & ! Intent(in)
+               w_tol_sqd, w_tol, rcond,                      & ! Intent(in)
+               low_lev_effect, high_lev_effect,              & ! Intent(in)
+               lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp,            & ! Intent(in)
+               lhs_diff_zm, C7_Skw_fnc,                      & ! Intent(in)
+               lhs_tp, lhs_ta_xm, lhs_pr1_wprtp,             & ! Intent(in)
+               l_implemented, solution(:,:,5+sclr_dim),      & ! Intent(in)
+               tridiag_solve_method,                         & ! Intent(in)
+               fill_holes_type,                              & ! Intent(in)
+               l_upwind_xm_ma,                               & ! Intent(in)
+               l_tke_aniso,                                  & ! Intent(in)
+               l_enable_relaxed_clipping,                    & ! Intent(in)
+               l_mono_flux_lim_thlm,                         & ! Intent(in)
+               l_mono_flux_lim_rtm,                          & ! Intent(in)
+               l_mono_flux_lim_um,                           & ! Intent(in)
+               l_mono_flux_lim_vm,                           & ! Intent(in)
+               l_mono_flux_lim_spikefix,                     & ! Intent(in)
+               stats,         &
+               um_pert, w_tol, upwp_pert, err_info )           ! Intent(inout)
+
+         if ( clubb_at_least_debug_level_api( 0 ) ) then
+           if ( any(err_info%err_code == clubb_fatal_error) ) then
+             write(fstderr, *) err_info%err_header_global
+             write(fstderr,*) "um_pert monotonic flux limiter:  tridiag failed"
+             return
+           end if
+         end if
+
+         call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+               gr, xm_wpxp_vm, dt, wp2, vp2, wm_zt,          & ! Intent(in)
+               vm_tndcy, rho_ds_zm, rho_ds_zt,               & ! Intent(in)
+               invrs_rho_ds_zm, invrs_rho_ds_zt,             & ! Intent(in)
+               w_tol_sqd, w_tol, rcond,                      & ! Intent(in)
+               low_lev_effect, high_lev_effect,              & ! Intent(in)
+               lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp,            & ! Intent(in)
+               lhs_diff_zm, C7_Skw_fnc,                      & ! Intent(in)
+               lhs_tp, lhs_ta_xm, lhs_pr1_wprtp,             & ! Intent(in)
+               l_implemented, solution(:,:,6+sclr_dim),      & ! Intent(in)
+               tridiag_solve_method,                         & ! Intent(in)
+               fill_holes_type,                              & ! Intent(in)
+               l_upwind_xm_ma,                               & ! Intent(in)
+               l_tke_aniso,                                  & ! Intent(in)
+               l_enable_relaxed_clipping,                    & ! Intent(in)
+               l_mono_flux_lim_thlm,                         & ! Intent(in)
+               l_mono_flux_lim_rtm,                          & ! Intent(in)
+               l_mono_flux_lim_um,                           & ! Intent(in)
+               l_mono_flux_lim_vm,                           & ! Intent(in)
+               l_mono_flux_lim_spikefix,                     & ! Intent(in)
+               stats,         &
+               vm_pert, w_tol, vpwp_pert, err_info )           ! Intent(inout)
+
+         if ( clubb_at_least_debug_level_api( 0 ) ) then
+           if ( any(err_info%err_code == clubb_fatal_error) ) then
+             write(fstderr, *) err_info%err_header_global
+             write(fstderr,*) "vm_pert monotonic flux limiter:  tridiag failed"
+             return
+           end if
+         end if
+
+      endif ! l_perturbed_wind
+
+    end if ! l_predict_upwp_vpwp
+
+    !$acc exit data delete( lhs, um_tndcy, vm_tndcy, upwp_forcing, &
+    !$acc                 vpwp_forcing, upthvp, vpthvp, upthlp, vpthlp, uprtp, vprtp, &
+    !$acc                 tau_C6_zm, upwp_forcing_pert, vpwp_forcing_pert, upthvp_pert, &
+    !$acc                 vpthvp_pert, upthlp_pert, vpthlp_pert, uprtp_pert, vprtp_pert, &
+    !$acc                 rhs, rhs_save, solution, old_solution, rcond, zeros_vector, &
+    !$acc                 ddzt_um, ddzt_vm, ddzt_um_pert, ddzt_vm_pert, upthvp_tmp, vpthvp_tmp, &
+    !$acc                 um_smth, vm_smth )
+
+    !$acc exit data if( sclr_dim > 0 ) delete( wpsclrp_forcing )
+
+  end subroutine solve_xm_wpxp_with_single_lhs
+
+  !==========================================================================================
+
+  subroutine solve_xm_wpxp_with_multiple_lhs( nzm, nzt, ngrdcol, sclr_dim, sclr_tol, gr, dt, &
+                                              l_iter, nrhs, wm_zt, wp2, &
+                                              rtpthvp, rtm_forcing, wprtp_forcing, thlpthvp, &
+                                              thlm_forcing,   wpthlp_forcing, rho_ds_zm, &
+                                              rho_ds_zt, invrs_rho_ds_zm, invrs_rho_ds_zt, &
+                                              thv_ds_zm, rtp2, thlp2, l_implemented, &
+                                              sclrpthvp, sclrm_forcing, sclrp2, &
+                                              low_lev_effect, high_lev_effect, C7_Skw_fnc, &
+                                              lhs_diff_zm, lhs_diff_zt, lhs_ma_zt, lhs_ma_zm, &
+                                              lhs_ta_wprtp, lhs_ta_wpthlp, lhs_ta_wpsclrp, &
+                                              rhs_ta_wprtp, rhs_ta_wpthlp, rhs_ta_wpsclrp, &
+                                              lhs_tp, lhs_ta_xm, lhs_ac_pr2, lhs_pr1_wprtp, &
+                                              lhs_pr1_wpthlp, lhs_pr1_wpsclrp, &
+                                              penta_solve_method, &
+                                              tridiag_solve_method, &
+                                              fill_holes_type, &
+                                              l_diffuse_rtm_and_thlm, &
+                                              l_upwind_xm_ma, &
+                                              l_tke_aniso, &
+                                              l_enable_relaxed_clipping, &
+                                              l_mono_flux_lim_thlm, &
+                                              l_mono_flux_lim_rtm, &
+                                              l_mono_flux_lim_um, &
+                                              l_mono_flux_lim_vm, &
+                                              l_mono_flux_lim_spikefix, &
+                                              wprtp_cl_num, wpthlp_cl_num, &
+                                              stats,         &
+                                              rtm, wprtp, thlm, wpthlp, sclrm, wpsclrp, err_info )
+    !
+    ! Description: This subroutine solves all xm_wpxp when all the LHS matrices are NOT equal.
+    !              This means multiple solves are required, one for each unique LHS.
+    !
+    !----------------------------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid    ! Type
+
+    use error_code, only: &
+        clubb_at_least_debug_level_api,  & ! Procedure
+        clubb_fatal_error              ! Constants
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    use constants_clubb, only: &
+        fstderr, &  ! Constant
+        rt_tol, &
+        thl_tol, &
+        thl_tol_mfl, &
+        rt_tol_mfl, &
+        zero
+
+    use model_flags, only: &
+        penta_bicgstab
+
+    use err_info_type_module, only: &
+      err_info_type     ! Type
+
+    implicit none
+
+    ! ------------------- Input Variables -------------------
+    integer, intent(in) :: &
+      nzm,      & ! Number of momentum vertical levels
+      nzt,      & ! Number of thermodynamic vertical levels
+      ngrdcol,  & ! Number of grid columns
+      sclr_dim    ! Number of passive scalars
+
+    real( kind = core_rknd ), intent(in), dimension(sclr_dim) :: &
+      sclr_tol          ! Threshold(s) on the passive scalars  [units vary]
+
+    type (grid), intent(in) :: &
+      gr
+
+    real( kind = core_rknd ), intent(in) :: &
+      dt                 ! Timestep                                 [s]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt) :: &
+      wm_zt,           & ! w wind component on thermodynamic levels [m/s]
+      rtm_forcing,     & ! r_t forcing (thermodynamic levels)       [(kg/kg)/s]
+      thlm_forcing,    & ! th_l forcing (thermodynamic levels)      [K/s]
+      rho_ds_zt,       & ! Dry, static density on thermo. levels    [kg/m^3]
+      invrs_rho_ds_zt    ! Inv. dry, static density @ thermo. levs. [m^3/kg]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm) :: &
+      wp2,             & ! w'^2 (momentum levels)                   [m^2/s^2]
+      rtpthvp,         & ! r_t'th_v' (momentum levels)              [(kg/kg) K]
+      wprtp_forcing,   & ! <w'r_t'> forcing (momentum levels)       [(kg/kg)/s^2]
+      thlpthvp,        & ! th_l'th_v' (momentum levels)             [K^2]
+      wpthlp_forcing,  & ! <w'th_l'> forcing (momentum levels)      [K/s^2]
+      rho_ds_zm,       & ! Dry, static density on momentum levels   [kg/m^3]
+      invrs_rho_ds_zm, & ! Inv. dry, static density @ moment. levs. [m^3/kg]
+      thv_ds_zm,       & ! Dry, base-state theta_v on moment. levs. [K]
+      rtp2,            & ! r_t'^2 (momentum levels)                 [(kg/kg)^2]
+      thlp2              ! th_l'^2 (momentum levels)                [K^2]
+
+    logical, intent(in) :: &
+      l_implemented, &      ! True if CLUBB is being implemented and run in a host model
+      l_iter
+
+    ! Additional variables for passive scalars
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt,sclr_dim) :: &
+      sclrm_forcing    ! sclrm forcing (thermodynamic levels)  [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm,sclr_dim) :: &
+      sclrpthvp,     & ! <sclr' th_v'> (momentum levels)       [Units vary]
+      sclrp2           ! For clipping Vince Larson             [Units vary]
+
+    ! LHS/RHS terms
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzt), intent(in) :: &
+      lhs_diff_zt,  & ! Diffusion term for w'x'
+      lhs_ma_zt       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_diff_zm,  & ! Diffusion term for w'x'
+      lhs_ma_zm       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_ta_wprtp,   & ! w'r_t' turbulent advection contributions to lhs
+      lhs_ta_wpthlp     ! w'thl' turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm,sclr_dim), intent(in) :: &
+      lhs_ta_wpsclrp    ! w'sclr' turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      rhs_ta_wprtp,  & ! w'r_t' turbulent advection contributions to rhs
+      rhs_ta_wpthlp    ! w'thl' turbulent advection contributions to rhs
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim), intent(in) :: &
+      rhs_ta_wpsclrp    ! w'sclr' turbulent advection contributions to rhs
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm), intent(in) :: &
+      lhs_tp        ! Turbulent production terms of w'x'
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt), intent(in) :: &
+      lhs_ta_xm     ! Turbulent advection terms of xm
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      lhs_ac_pr2,     & ! Accumulation of w'x' and w'x' pressure term 2
+      lhs_pr1_wprtp,  & ! Pressure term 1 for w'r_t' for all grid levels
+      lhs_pr1_wpthlp, & ! Pressure term 1 for w'thl' for all grid levels
+      lhs_pr1_wpsclrp   ! Pressure term 1 for w'sclr' for all grid levels
+
+    ! Variables used as part of the monotonic turbulent advection scheme.
+    ! Find the lowermost and uppermost grid levels that can have an effect
+    ! on the central thermodynamic level during the course of a time step,
+    ! due to the effects of turbulent advection only.
+    integer, dimension(ngrdcol,nzt), intent(in) :: &
+      low_lev_effect, & ! Index of the lowest level that has an effect.
+      high_lev_effect   ! Index of the highest level that has an effect.
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      C7_Skw_fnc
+
+    integer, intent(in) :: &
+      nrhs         ! Number of RHS vectors
+
+    integer, intent(in) :: &
+      tridiag_solve_method, & ! Specifier for method to solve tridiagonal systems
+      fill_holes_type         ! Specifier for which hole filling method to use
+
+    logical, intent(in) :: &
+      l_diffuse_rtm_and_thlm,    & ! This flag determines whether or not we want
+                                   ! CLUBB to do diffusion on rtm and thlm
+      l_upwind_xm_ma,            & ! This flag determines whether we want to use
+                                   ! an upwind differencing approximation rather
+                                   ! than a centered differencing for turbulent
+                                   ! or mean advection terms. It affects rtm,
+                                   ! thlm, sclrm, um and vm.
+      l_tke_aniso,               & ! For anisotropic turbulent kinetic energy,
+                                   ! i.e. TKE = 1/2 (u'^2 + v'^2 + w'^2)
+      l_enable_relaxed_clipping, & ! Flag to relax clipping on wpxp in
+                                   ! xm_wpxp_clipping_and_stats
+      l_mono_flux_lim_thlm,      & ! Flag to turn on monotonic flux limiter for thlm
+      l_mono_flux_lim_rtm,       & ! Flag to turn on monotonic flux limiter for rtm
+      l_mono_flux_lim_um,        & ! Flag to turn on monotonic flux limiter for um
+      l_mono_flux_lim_vm,        & ! Flag to turn on monotonic flux limiter for vm
+      l_mono_flux_lim_spikefix     ! Flag to implement monotonic flux limiter code that
+                                   ! eliminates spurious drying tendencies at model top
+
+    integer, intent(in) :: &
+      penta_solve_method ! Method to solve then penta-diagonal system
+
+    integer, intent(inout) :: &
+      wprtp_cl_num, &
+      wpthlp_cl_num
+
+    type(stats_type), intent(inout) :: &
+      stats
+
+    ! ------------------- Input/Output Variables -------------------
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt) :: &
+      rtm,       & ! r_t  (total water mixing ratio)           [kg/kg]
+      thlm         ! th_l (liquid water potential temperature) [K]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm) :: &
+      wprtp,     & ! w'r_t'                                    [(kg/kg) m/s]
+      wpthlp       ! w'th_l'                                   [K m/s]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt,sclr_dim) :: &
+      sclrm          !                                     [Units vary]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm,sclr_dim) :: &
+      wpsclrp        !                                     [Units vary]
+
+    type(err_info_type), intent(inout) :: &
+      err_info      ! err_info struct containing err_code and err_header
+
+    ! ------------------- Local Variables -------------------
+
+    real( kind = core_rknd ), dimension(nsup+nsub+1,ngrdcol,2*nzm-1) :: &
+      lhs  ! Implicit contributions to wpxp/xm (band diag. matrix) (LAPACK)
+
+    real( kind = core_rknd ), dimension(ngrdcol,2*nzm-1,nrhs) :: &
+      rhs,        & ! Right-hand sides of band diag. matrix. (LAPACK)
+      rhs_save,   & ! Saved Right-hand sides of band diag. matrix. (LAPACK)
+      solution,   & ! solution vectors of band diag. matrix. (LAPACK)
+      old_solution  ! previous solutions
+
+    ! Additional variables for passive scalars
+    real( kind = core_rknd ), dimension(ngrdcol,nzm,sclr_dim) :: &
+      wpsclrp_forcing    ! <w'sclr'> forcing (momentum levels)  [m/s{un vary}]
+
+    ! Constant parameters as a function of Skw.
+
+    real( kind = core_rknd ), dimension(ngrdcol) :: rcond
+
+    integer :: i, sclr, k
+
+    ! ------------------- Begin Code -------------------
+
+    ! Compute the implicit portion of the r_t and w'r_t' equations.
+    ! Build the left-hand side matrix.
+    call xm_wpxp_lhs( nzm, nzt, ngrdcol, l_iter, dt,                           & ! In
+                      l_implemented, lhs_diff_zm, lhs_diff_zt,                 & ! In
+                      lhs_ma_zm, lhs_ma_zt, lhs_ta_wprtp, lhs_ta_xm,           & ! In
+                      lhs_tp, lhs_pr1_wprtp, lhs_ac_pr2,                       & ! In
+                      l_diffuse_rtm_and_thlm,                                  & ! In
+                      lhs )                                                      ! Out
+
+    ! Compute the explicit portion of the r_t and w'r_t' equations.
+    ! Build the right-hand side vector.
+    call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_rtm, l_iter, dt,         & ! In
+                      rtm, wprtp, rtm_forcing, wprtp_forcing, C7_Skw_fnc,     & ! In
+                      rtpthvp, rhs_ta_wprtp, thv_ds_zm,                       & ! In
+                      lhs_pr1_wprtp, lhs_ta_wprtp,                            & ! In
+                      stats,                                                   & ! InOut
+                      rhs(:,:,1) )                                              ! Out
+
+    ! Save the value of rhs, which will be overwritten with the solution as
+    ! part of the solving routine.
+    rhs_save = rhs
+
+    ! Use the previous solution as an initial guess for the bicgstab method
+    if ( penta_solve_method == penta_bicgstab ) then
+      do k = 1, nzt
+        old_solution(:,2*k,1) = rtm(:,k)
+      end do
+      do k = 1, nzm
+        old_solution(:,2*k-1,1) = wprtp(:,k)
+      end do
+    end if
+
+    ! Solve r_t / w'r_t'
+    if ( stats%l_sample .and.             &
+         var_on_stats_list( stats, "rtm_matrix_condt_num" ) ) then
+      call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                          penta_solve_method,     & ! Intent(in)
+                          l_implemented,           & ! Intent(in)
+                          old_solution,           & ! Intent(in)
+                          lhs, rhs, err_info,     & ! Intent(inout)
+                          solution, rcond )         ! Intent(out)
+    else
+      call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                          penta_solve_method,     & ! Intent(in)
+                          l_implemented,           & ! Intent(in)
+                          old_solution,           & ! Intent(in)
+                          lhs, rhs, err_info,     & ! Intent(inout)
+                          solution )                ! Intent(out)
+    end if
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr, *) err_info%err_header_global
+        do i = 1, ngrdcol
+          write(fstderr,*) "Mean total water & total water flux LU decomp. failed"
+          write(fstderr,*) "rtm and wprtp LHS"
+          do k = 1, nzm-1
+            write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                             "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+            write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                             "LHS = ", lhs(1:nsup+nsub+1,i,2*k)
+          end do ! k = 1, nzm-1
+          k = nzm
+          write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                           "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+          write(fstderr,*) "rtm and wprtp RHS"
+          do k = 1, nzm-1
+            write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                             "RHS = ", rhs_save(i,2*k-1,1)
+            write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                             "RHS = ", rhs_save(i,2*k,1)
+          end do ! k = 1, nzm-1
+          k = nzm
+          write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                           "RHS = ", rhs_save(i,2*k-1,1)
+        end do
+        return
+      end if
+    end if
+
+    call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+           gr, xm_wpxp_rtm, dt, wp2, rtp2, wm_zt, &       ! Intent(in)
+           rtm_forcing, rho_ds_zm, rho_ds_zt, &           ! Intent(in)
+           invrs_rho_ds_zm, invrs_rho_ds_zt, &            ! Intent(in)
+           rt_tol**2, rt_tol, rcond, &                    ! Intent(in)
+           low_lev_effect, high_lev_effect, &             ! Intent(in)
+           lhs_ma_zt, lhs_ma_zm, lhs_ta_wprtp, &          ! Intent(in)
+           lhs_diff_zm, C7_Skw_fnc, &                     ! Intent(in)
+           lhs_tp, lhs_ta_xm, lhs_pr1_wprtp, &            ! Intent(in)
+           l_implemented, solution(:,:,1), &              ! Intent(in)
+           tridiag_solve_method, &                        ! Intent(in)
+           fill_holes_type, &                             ! Intent(in)
+           l_upwind_xm_ma, &                              ! Intent(in)
+           l_tke_aniso, &                                 ! Intent(in)
+           l_enable_relaxed_clipping, &                   ! Intent(in)
+           l_mono_flux_lim_thlm, &                        ! Intent(in)
+           l_mono_flux_lim_rtm, &                         ! Intent(in)
+           l_mono_flux_lim_um, &                          ! Intent(in)
+           l_mono_flux_lim_vm, &                          ! Intent(in)
+           l_mono_flux_lim_spikefix, &                    ! Intent(in)
+           stats,         &
+           rtm, rt_tol_mfl, wprtp, err_info,              & ! Intent(inout)
+           wpxp_cl_num = wprtp_cl_num )
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr, *) err_info%err_header_global
+        write(fstderr,*) "rtm monotonic flux limiter:  tridiag failed"
+        return
+      end if
+    end if
+
+    ! Compute the implicit portion of the th_l and w'th_l' equations.
+    ! Build the left-hand side matrix.
+    call xm_wpxp_lhs( nzm, nzt, ngrdcol, l_iter, dt,                            & ! In
+                      l_implemented, lhs_diff_zm, lhs_diff_zt,                  & ! In
+                      lhs_ma_zm, lhs_ma_zt, lhs_ta_wpthlp, lhs_ta_xm,           & ! In
+                      lhs_tp, lhs_pr1_wpthlp, lhs_ac_pr2,                       & ! In
+                      l_diffuse_rtm_and_thlm,                                   & ! In
+                      lhs )                                                       ! Out
+
+    ! Compute the explicit portion of the th_l and w'th_l' equations.
+    ! Build the right-hand side vector.
+    call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_thlm, l_iter, dt,           & ! In
+                      thlm, wpthlp, thlm_forcing, wpthlp_forcing, C7_Skw_fnc,    & ! In
+                      thlpthvp, rhs_ta_wpthlp, thv_ds_zm,                        & ! In
+                      lhs_pr1_wpthlp, lhs_ta_wpthlp,                             & ! In
+                      stats,                                                      & ! InOut
+                      rhs(:,:,1) )                                                 ! Out
+
+    ! Save the value of rhs, which will be overwritten with the solution as
+    ! part of the solving routine.
+    rhs_save = rhs
+
+    ! Use the previous solution as an initial guess for the bicgstab method
+    if ( penta_solve_method == penta_bicgstab ) then
+      do k = 1, nzt
+        old_solution(:,2*k,1) = thlm(:,k)
+      end do
+      do k = 1, nzm
+        old_solution(:,2*k-1,1) = wpthlp(:,k)
+      end do
+    end if
+
+    ! Solve for th_l / w'th_l'
+    if ( stats%l_sample .and.             &
+         var_on_stats_list( stats, "thlm_matrix_condt_num" ) ) then
+      call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                          penta_solve_method,     & ! Intent(in)
+                          l_implemented,           & ! Intent(in)
+                          old_solution,           & ! Intent(in)
+                          lhs, rhs, err_info,     & ! Intent(inout)
+                          solution, rcond )         ! Intent(out)
+    else
+      call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                          penta_solve_method,     & ! Intent(in)
+                          l_implemented,           & ! Intent(in)
+                          old_solution,           & ! Intent(in)
+                          lhs, rhs, err_info,     & ! Intent(inout)
+                          solution )                ! Intent(out)
+    end if
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr, *) err_info%err_header_global
+        do i = 1, ngrdcol
+          write(fstderr,*) "Liquid pot. temp & thetal flux LU decomp. failed"
+          write(fstderr,*) "thlm and wpthlp LHS"
+          do k = 1, nzm-1
+             write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                              "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+             write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                              "LHS = ", lhs(1:nsup+nsub+1,i,2*k)
+          end do ! k = 1, nzm-1
+          k = nzm
+          write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                           "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+          write(fstderr,*) "thlm and wpthlp RHS"
+          do k = 1, nzm-1
+             write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                              "RHS = ", rhs_save(i,2*k-1,1)
+             write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                              "RHS = ", rhs_save(i,2*k,1)
+          end do ! k = 1, nzm-1
+          k = nzm
+          write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                           "RHS = ", rhs_save(i,2*k-1,1)
+        end do
+        return
+      end if
+    end if
+
+    call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, & ! Intent(in)
+           gr, xm_wpxp_thlm, dt, wp2, thlp2, wm_zt, &     ! Intent(in)
+           thlm_forcing, rho_ds_zm, rho_ds_zt, &          ! Intent(in)
+           invrs_rho_ds_zm, invrs_rho_ds_zt, &            ! Intent(in)
+           thl_tol**2, thl_tol, rcond, &                  ! Intent(in)
+           low_lev_effect, high_lev_effect, &             ! Intent(in)
+           lhs_ma_zt, lhs_ma_zm, lhs_ta_wpthlp, &         ! Intent(in)
+           lhs_diff_zm, C7_Skw_fnc, &                     ! Intent(in)
+           lhs_tp, lhs_ta_xm, lhs_pr1_wpthlp, &           ! Intent(in)
+           l_implemented, solution(:,:,1),  &             ! Intent(in)
+           tridiag_solve_method, &                        ! Intent(in)
+           fill_holes_type, &                             ! Intent(in)
+           l_upwind_xm_ma, &                              ! Intent(in)
+           l_tke_aniso, &                                 ! Intent(in)
+           l_enable_relaxed_clipping, &                   ! Intent(in)
+           l_mono_flux_lim_thlm, &                        ! Intent(in)
+           l_mono_flux_lim_rtm, &                         ! Intent(in)
+           l_mono_flux_lim_um, &                          ! Intent(in)
+           l_mono_flux_lim_vm, &                          ! Intent(in)
+           l_mono_flux_lim_spikefix, &                    ! Intent(in)
+           stats,         &
+           thlm, thl_tol_mfl, wpthlp, err_info,           & ! Intent(inout)
+           wpxp_cl_num = wpthlp_cl_num )
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr, *) err_info%err_header_global
+        write(fstderr,*) "thlm monotonic flux limiter:  tridiag failed"
+        return
+      end if
+    end if
+
+    ! Solve sclrm / wpsclrp
+    ! If sclr_dim is 0, then this loop will execute 0 times.
+! ---> h1g, 2010-06-15
+! scalar transport, e.g, droplet and ice number concentration
+! are handled in  " advance_sclrm_Nd_module.F90 "
+    do sclr = 1, sclr_dim, 1
+! <--- h1g, 2010-06-15
+
+      ! Set <w'sclr'> forcing to 0 unless unless testing the wpsclrp code
+      ! using wprtp or wpthlp (then use wprtp_forcing or wpthlp_forcing).
+      wpsclrp_forcing(:,:,sclr) = zero
+
+      ! Compute the implicit portion of the sclr and w'sclr' equations.
+      ! Build the left-hand side matrix.
+      call xm_wpxp_lhs( nzm, nzt, ngrdcol, l_iter, dt,                                       & ! In
+                        l_implemented, lhs_diff_zm, lhs_diff_zt,                             & ! In
+                        lhs_ma_zm, lhs_ma_zt, lhs_ta_wpsclrp(:,:,:,sclr), lhs_ta_xm,         & ! In
+                        lhs_tp, lhs_pr1_wpsclrp, lhs_ac_pr2,                                 & ! In
+                        l_diffuse_rtm_and_thlm,                                              & ! In
+                        lhs )                                                                  ! Out
+
+      ! Compute the explicit portion of the sclrm and w'sclr' equations.
+      ! Build the right-hand side vector.
+      call xm_wpxp_rhs( nzm, nzt, ngrdcol, gr, xm_wpxp_scalar, l_iter, dt,                & ! In
+                        sclrm(:,:,sclr), wpsclrp(:,:,sclr), sclrm_forcing(:,:,sclr),      & ! In
+                        wpsclrp_forcing(:,:,sclr), C7_Skw_fnc,                            & ! In
+                        sclrpthvp(:,:,sclr), rhs_ta_wpsclrp(:,:,sclr), thv_ds_zm,         & ! In
+                        lhs_pr1_wpsclrp, lhs_ta_wpsclrp(:,:,:,sclr),                      & ! In
+                        stats,                                                             & ! InOut
+                        rhs(:,:,1) )                                                        ! Out
+
+      ! Save the value of rhs, which will be overwritten with the solution as
+      ! part of the solving routine.
+      rhs_save = rhs
+
+      ! Use the previous solution as an initial guess for the bicgstab method
+      if ( penta_solve_method == penta_bicgstab ) then
+        do k = 1, nzt
+          old_solution(:,2*k,1) = sclrm(:,k,sclr)
+        end do
+        do k = 1, nzm
+          old_solution(:,2*k-1,1) = wpsclrp(:,k,sclr)
+        end do
+      end if
+
+      ! Solve for sclrm / w'sclr'
+      call xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, & ! Intent(in)
+                          penta_solve_method,     & ! Intent(in)
+                          l_implemented,           & ! Intent(in)
+                          old_solution,           & ! Intent(in)
+                          lhs, rhs, err_info,     & ! Intent(inout)
+                          solution )                ! Intent(out)
+
+      if ( clubb_at_least_debug_level_api( 0 ) ) then
+        if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          do i = 1, ngrdcol
+            write(fstderr,*) "Passive scalar # ", sclr, " LU decomp. failed."
+            write(fstderr,*) "sclrm and wpsclrp LHS"
+            do k = 1, nzm-1
+               write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                                "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+               write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                                "LHS = ", lhs(1:nsup+nsub+1,i,2*k)
+            end do ! k = 1, nzm-1
+            k = nzm
+            write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                             "LHS = ", lhs(1:nsup+nsub+1,i,2*k-1)
+            write(fstderr,*) "sclrm and wpsclrp RHS"
+            do k = 1, nzm-1
+               write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                                "RHS = ", rhs_save(i,2*k-1,1)
+               write(fstderr,*) "grid col = ", i, "zt level = ", k, "height [m] = ", gr%zt(i,k), &
+                                "RHS = ", rhs_save(i,2*k,1)
+            end do ! k = 1, nzm-1
+            k = nzm
+            write(fstderr,*) "grid col = ", i, "zm level = ", k, "height [m] = ", gr%zm(i,k), &
+                             "RHS = ", rhs_save(i,2*k-1,1)
+          end do
+          return
+        end if
+      end if
+
+      call xm_wpxp_clipping_and_stats( nzm, nzt, ngrdcol, &          ! Intent(in)
+             gr, xm_wpxp_scalar, dt, wp2, sclrp2(:,:,sclr), wm_zt, & ! Intent(in)
+             sclrm_forcing(:,:,sclr),  &                             ! Intent(in)
+             rho_ds_zm, rho_ds_zt, &                                 ! Intent(in)
+             invrs_rho_ds_zm, invrs_rho_ds_zt, &                     ! Intent(in)
+             sclr_tol(sclr)**2, sclr_tol(sclr), rcond, &             ! Intent(in)
+             low_lev_effect, high_lev_effect, &                      ! Intent(in)
+             lhs_ma_zt, lhs_ma_zm, lhs_ta_wpsclrp(:,:,:,sclr), &     ! Intent(in)
+             lhs_diff_zm, C7_Skw_fnc, &                              ! Intent(in)
+             lhs_tp, lhs_ta_xm, lhs_pr1_wpsclrp, &                   ! Intent(in)
+             l_implemented, solution(:,:,1),  &                      ! Intent(in)
+             tridiag_solve_method, &                                 ! Intent(in)
+             fill_holes_type, &                                      ! Intent(in)
+             l_upwind_xm_ma, &                                       ! Intent(in)
+             l_tke_aniso, &                                          ! Intent(in)
+             l_enable_relaxed_clipping, &                            ! Intent(in)
+             l_mono_flux_lim_thlm, &                                 ! Intent(in)
+             l_mono_flux_lim_rtm, &                                  ! Intent(in)
+             l_mono_flux_lim_um, &                                   ! Intent(in)
+             l_mono_flux_lim_vm, &                                   ! Intent(in)
+             l_mono_flux_lim_spikefix, &                             ! Intent(in)
+             stats,         &
+             sclrm(:,:,sclr), sclr_tol(sclr), wpsclrp(:,:,sclr), err_info ) ! Intent(inout)
+
+      if ( clubb_at_least_debug_level_api( 0 ) ) then
+        if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          write(fstderr,*) "sclrm # ", sclr, "monotonic flux limiter: tridiag failed"
+          return
+        end if
+      end if
+
+    end do ! passive scalars
+
+  end subroutine solve_xm_wpxp_with_multiple_lhs
+
+  !=============================================================================
+  subroutine xm_wpxp_solve( nzm, ngrdcol, nrhs, gr, &
+                            penta_solve_method, &
+                            l_implemented, &
+                            old_solution, &
+                            lhs, rhs, err_info, &
+                            solution, rcond )
+
+    ! Description:
+    !   Solve for xm / w'x' using the band diagonal solver.
+
+    ! References:
+    !   None
+    !------------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid    ! Type
+
+    use matrix_solver_wrapper, only: &
+        band_solve ! Procedure(s)
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    use constants_clubb, only: &
+        fstderr     ! Constant(s)
+
+    use error_code, only: &
+        clubb_at_least_debug_level_api,     & ! Procedure
+        clubb_fatal_error                 ! Constant
+
+    use err_info_type_module, only: &
+      err_info_type     ! Type
+
+    use model_flags, only: &
+        l_force_descending_solves, & ! Variable(s)
+        penta_bicgstab
+
+    implicit none
+
+    !------------------------- Input Variables -------------------------
+    integer, intent(in) :: &
+      nzm, &
+      ngrdcol
+
+    integer, intent(in) :: &
+      nrhs ! Number of rhs vectors
+
+    type( grid ), intent(in) :: &
+      gr
+
+    integer, intent(in) :: &
+      penta_solve_method ! Method to solve then penta-diagonal system
+
+    logical, intent(in) :: &
+      l_implemented ! True if CLUBB is being implemented and run in a host model
+
+    !------------------------- Input/Output Variables -------------------------
+    real( kind = core_rknd ), intent(inout), dimension(nsup+nsub+1,ngrdcol,2*nzm-1) :: &
+      lhs  ! Implicit contributions to wpxp/xm (band diag. matrix in LAPACK storage)
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,2*nzm-1,nrhs) :: &
+      rhs      ! Right-hand side of band diag. matrix. (LAPACK storage)
+
+    real( kind = core_rknd ), intent(inout), dimension(nsup+nsub+1,ngrdcol,2*nzm-1) :: &
+      old_solution
+
+    type(err_info_type), intent(inout) :: &
+      err_info      ! err_info struct containing err_code and err_header
+
+    !------------------------- Output Variables -------------------------
+    real( kind = core_rknd ), intent(out), dimension(ngrdcol,2*nzm-1,nrhs) :: &
+      solution ! Solution to band diagonal system (LAPACK storage)
+
+    real( kind = core_rknd ), optional, dimension(ngrdcol), intent(out) :: &
+      rcond ! Est. of the reciprocal of the condition #
+
+    !------------------------- Local Variables --------------------
+
+    !------------------------- Begin Code -------------------------
+
+    ! Matrix solves are bit-different between ascending and descending.
+    ! This ensures matrices are solved in the same (descending) order,
+    ! which is useful for ensuring BFBness between grid modes
+    if ( l_force_descending_solves .and. gr%grid_dir_indx > 0 ) then
+
+      ! We need to flip in both the vertical dimensions and the bands for the lhs
+      lhs(:,:,:) = lhs(5:1:-1,:,2*nzm-1:1:-1)
+
+      rhs(:,:,:) = rhs(:,2*nzm-1:1:-1,:)
+
+      if ( penta_solve_method == penta_bicgstab ) then
+        old_solution(:,:,:) = old_solution(:,2*nzm-1:1:-1,:)
+      end if
+
+    endif
+
+    ! Solve the system
+    call band_solve( "xm_wpxp", penta_solve_method,      & ! Intent(in)
+                     ngrdcol, nsup, nsub, 2*nzm-1, nrhs, & ! Intent(in)
+                     l_implemented,                       & ! Intent(in)
+                     lhs, rhs, err_info,                 & ! Intent(inout)
+                     solution, &
+                     rcond = rcond, &
+                     old_soln = old_solution )                     ! Intent(out)
+
+    ! Flip the back to the ascending direction if we forced the solve
+    ! to be in descending mode
+    if ( l_force_descending_solves .and. gr%grid_dir_indx > 0 ) then
+      solution(:,:,:) = solution(:,2*nzm-1:1:-1,:)
+    endif
+
+    if ( clubb_at_least_debug_level_api( 0 ) ) then
+      if ( any(err_info%err_code == clubb_fatal_error) ) then
+        write(fstderr, *) err_info%err_header_global
+        write(fstderr,*) "Error in xm_wpxp_solve"
+        return
+      end if
+    end if
+
+    return
+
+  end subroutine xm_wpxp_solve
+
+!===============================================================================
+  subroutine xm_wpxp_clipping_and_stats( &
+               nzm, nzt, ngrdcol, gr, solve_type, dt, wp2, xp2, wm_zt, &
+               xm_forcing, rho_ds_zm, rho_ds_zt, &
+               invrs_rho_ds_zm, invrs_rho_ds_zt, &
+               xp2_threshold, xm_threshold, rcond, &
+               low_lev_effect, high_lev_effect, &
+               lhs_ma_zt, lhs_ma_zm, lhs_ta_wpxp, &
+               lhs_diff_zm, C7_Skw_fnc, &
+               lhs_tp, lhs_ta_xm, lhs_pr1, &
+               l_implemented, solution, &
+               tridiag_solve_method, &
+               fill_holes_type, &
+               l_upwind_xm_ma, &
+               l_tke_aniso, &
+               l_enable_relaxed_clipping, &
+               l_mono_flux_lim_thlm, &
+               l_mono_flux_lim_rtm, &
+               l_mono_flux_lim_um, &
+               l_mono_flux_lim_vm, &
+               l_mono_flux_lim_spikefix, &
+               stats,         &
+               xm, xm_tol, wpxp, err_info, &
+               wpxp_cl_num )
+
+    ! Description:
+    ! Clips and computes implicit stats for an artitrary xm and wpxp
+    !
+    ! References:
+    !   None
+    !-----------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid ! Type
+
+    use clubb_precision, only:  &
+        core_rknd ! Variable(s)
+
+    use mono_flux_limiter, only: &
+        monotonic_turbulent_flux_limit ! Procedure(s)
+
+    use pos_definite_module, only:  &
+        pos_definite_adj ! Procedure(s)
+
+    use clip_explicit, only: &
+        clip_covar,   & ! Procedure(s)
+        clip_wprtp,   & ! Variable(s)
+        clip_wpthlp,  &
+        clip_upwp,    &
+        clip_vpwp,    &
+        clip_wpsclrp, &
+        wprtp_cl_max, &
+        wpthlp_cl_max, &
+        upwp_cl_max, &
+        vpwp_cl_max
+
+    use model_flags, only: &
+        l_pos_def, &     ! Logical for whether to apply the positive definite scheme to rtm
+        l_clip_turb_adv  ! Logical for whether to clip xm when wpxp is clipped
+
+    use constants_clubb, only: &
+        fstderr, & ! Constant(s)
+        one, &
+        zero, &
+        gamma_over_implicit_ts
+
+    use fill_holes, only: &
+        fill_holes_vertical_api ! Procedure
+
+    use error_code, only: &
+        clubb_at_least_debug_level_api, & ! Procedure
+        clubb_fatal_error                 ! Constant
+
+    use err_info_type_module, only: &
+        err_info_type     ! Type
+
+    implicit none
+
+    !--------------------------- Input Variables ---------------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    type (grid), intent(in) :: gr
+
+    integer, intent(in) ::  &
+      solve_type  ! Variables being solved for.
+
+    real( kind = core_rknd ), intent(in) ::  &
+      dt  ! Timestep   [s]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzt) ::  &
+      wm_zt,           & ! w wind component on thermodynamic levels [m/s]
+      xm_forcing,      & ! xm forcings (thermodynamic levels)       [units vary]
+      rho_ds_zt,       & ! Dry, static density on thermo. levels    [kg/m^3]
+      invrs_rho_ds_zt    ! Inv. dry, static density @ thermo. levs. [m^3/kg]
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,nzm) ::  &
+      wp2,             & ! w'^2 (momentum levels)                   [m^2/s^2]
+      xp2,             & ! x'^2 (momentum levels)                   [{xm units}^2]
+      rho_ds_zm,       & ! Dry, static density on momentum levels   [kg/m^3]
+      invrs_rho_ds_zm    ! Inv. dry, static density @ moment. levs. [m^3/kg]
+
+    real( kind = core_rknd ), intent(in) :: &
+      xp2_threshold, & ! Minimum allowable value of x'^2   [units vary]
+      xm_threshold,  & ! Minimum allowable value of xm     [units vary]
+      xm_tol           ! Minimum allowable deviation of xm [units vary]
+
+    real( kind = core_rknd ), dimension(ngrdcol), intent(in) :: &
+      rcond ! Reciprocal of the estimated condition number (from computing A^-1)
+
+    ! Variables used as part of the monotonic turbulent advection scheme.
+    ! Find the lowermost and uppermost grid levels that can have an effect
+    ! on the central thermodynamic level during the course of a time step,
+    ! due to the effects of turbulent advection only.
+    integer, dimension(ngrdcol,nzt), intent(in) ::  &
+      low_lev_effect, & ! Index of the lowest level that has an effect.
+      high_lev_effect   ! Index of the highest level that has an effect.
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzm), intent(in) :: &
+      lhs_diff_zm,  & ! Diffusion term for w'x'
+      lhs_ma_zm,    & ! Mean advection contributions to lhs
+      lhs_ta_wpxp     ! Turbulent advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags3,ngrdcol,nzt), intent(in) :: &
+      lhs_ma_zt       ! Mean advection contributions to lhs
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm), intent(in) :: &
+      lhs_tp        ! Turbulent production terms of w'x'
+
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt), intent(in) :: &
+      lhs_ta_xm     ! Turbulent advection terms of xm
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      lhs_pr1       ! Pressure term 1 for w'x'
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) ::  &
+      C7_Skw_fnc
+
+    logical, intent(in) :: &
+      l_implemented   ! True if CLUBB is being implemented and run in a host model
+
+    real( kind = core_rknd ), intent(in), dimension(ngrdcol,2*nzm-1) :: &
+      solution ! The <t+1> value of xm and wpxp   [units vary]
+
+    integer, intent(in) :: &
+      tridiag_solve_method, & ! Specifier for method to solve tridiagonal systems
+      fill_holes_type         ! Specifier for which hole filling method to use
+
+    logical, intent(in) :: &
+      l_upwind_xm_ma,            & ! This flag determines whether we want to use
+                                   ! an upwind differencing approximation rather
+                                   ! than a centered differencing for turbulent
+                                   ! or mean advection terms. It affects rtm,
+                                   ! thlm, sclrm, um and vm.
+      l_tke_aniso,               & ! For anisotropic turbulent kinetic energy,
+                                   ! i.e. TKE = 1/2 (u'^2 + v'^2 + w'^2)
+      l_enable_relaxed_clipping, & ! Flag to relax clipping on wpxp in
+                                   ! xm_wpxp_clipping_and_stats
+      l_mono_flux_lim_thlm,      & ! Flag to turn on monotonic flux limiter for thlm
+      l_mono_flux_lim_rtm,       & ! Flag to turn on monotonic flux limiter for rtm
+      l_mono_flux_lim_um,        & ! Flag to turn on monotonic flux limiter for um
+      l_mono_flux_lim_vm,        & ! Flag to turn on monotonic flux limiter for vm
+      l_mono_flux_lim_spikefix     ! Flag to implement monotonic flux limiter code that
+                                   ! eliminates spurious drying tendencies at model top
+
+    integer, intent(inout), optional :: &
+      wpxp_cl_num
+
+    type(stats_type), intent(inout) :: &
+      stats
+
+    !--------------------------- Input/Output Variables ---------------------------
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzt) :: &
+      xm        ! The mean x field  [units vary]
+
+    real( kind = core_rknd ), intent(inout), dimension(ngrdcol,nzm) :: &
+      wpxp      ! The flux of x     [units vary m/s]
+
+    type(err_info_type), intent(inout) :: &
+      err_info      ! err_info struct containing err_code and err_header
+
+    !--------------------------- Local Variables ---------------------------
+    integer :: &
+      solve_type_cl, & ! solve_type used for clipping statistics.
+      wpxp_cl_max     ! Number of clipping events in the timestep
+
+    character(len=10) :: &
+      solve_type_str ! solve_type as a string for debug output purposes
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      xm_old ! Old value of xm for positive definite scheme     [units vary]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      xm_pd ! Change in xm due to the pos. def. scheme
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      wpxp_pd ! Change in wpxp due to the pos. def. scheme
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      wpxp_chnge, &  ! Net change in w'x' due to clipping       [units vary]
+      xp2_relaxed    ! Value of x'^2 * clip_factor               [units vary]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      C7_Skw_fnc_plus_one,  & ! stats only
+      C7_Skw_fnc_zeros,     & ! stats only
+      wpxp_ac,              & ! stats only
+      wpxp_pr2                ! stats only
+
+    ! Indices
+    integer :: &
+      k, i, km1, kp1, &
+      k_xm, k_wpxp
+
+    character(len=32) :: &
+      name_xm_ta, &
+      name_xm_ma, &
+      name_xm_matrix_condt_num, &
+      name_xm_pd, &
+      name_xm_cl, &
+      name_wpxp_ma, &
+      name_wpxp_ta, &
+      name_wpxp_tp, &
+      name_wpxp_ac, &
+      name_wpxp_pr1, &
+      name_wpxp_pr2, &
+      name_wpxp_dp1, &
+      name_wpxp_pd
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      tmp_zt_stats
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      tmp_zm_stats
+
+    ! --------------------------- Begin code ---------------------------
+
+    !$acc enter data create( xm_old, wpxp_pd, xm_pd, wpxp_chnge, xp2_relaxed )
+
+    select case ( solve_type )
+
+    case ( xm_wpxp_rtm ) ! rtm/wprtp budget terms
+
+      ! This is a diagnostic from inverting the matrix, not a budget
+      name_xm_ta = "rtm_ta"
+      name_xm_ma = "rtm_ma"
+      name_xm_pd = "rtm_pd"
+      name_xm_cl = "rtm_cl"
+      name_xm_matrix_condt_num = "rtm_matrix_condt_num"
+      name_wpxp_ma = "wprtp_ma"
+      name_wpxp_ta = "wprtp_ta"
+      name_wpxp_tp = "wprtp_tp"
+      name_wpxp_ac = "wprtp_ac"
+      name_wpxp_pr1 = "wprtp_pr1"
+      name_wpxp_pr2 = "wprtp_pr2"
+      name_wpxp_dp1 = "wprtp_dp1"
+      name_wpxp_pd = "wprtp_pd"
+
+    case ( xm_wpxp_thlm ) ! thlm/wpthlp budget terms
+
+      ! This is a diagnostic from inverting the matrix, not a budget
+      name_xm_ta = "thlm_ta"
+      name_xm_ma = "thlm_ma"
+      name_xm_pd = ""
+      name_xm_cl = "thlm_cl"
+      name_xm_matrix_condt_num = "thlm_matrix_condt_num"
+      name_wpxp_ma = "wpthlp_ma"
+      name_wpxp_ta = "wpthlp_ta"
+      name_wpxp_tp = "wpthlp_tp"
+      name_wpxp_ac = "wpthlp_ac"
+      name_wpxp_pr1 = "wpthlp_pr1"
+      name_wpxp_pr2 = "wpthlp_pr2"
+      name_wpxp_dp1 = "wpthlp_dp1"
+      name_wpxp_pd = ""
+
+    case ( xm_wpxp_um ) ! um/upwp budget terms
+
+      ! This is a diagnostic from inverting the matrix, not a budget
+      name_xm_ta = "um_ta"
+      name_xm_ma = "um_ma"
+      name_xm_pd = ""
+      name_xm_cl = ""
+      name_xm_matrix_condt_num = ""
+      name_wpxp_ma = "upwp_ma"
+      name_wpxp_ta = "upwp_ta"
+      name_wpxp_tp = "upwp_tp"
+      name_wpxp_ac = "upwp_ac"
+      name_wpxp_pr1 = "upwp_pr1"
+      name_wpxp_pr2 = "upwp_pr2"
+      name_wpxp_dp1 = "upwp_dp1"
+      name_wpxp_pd = ""
+
+    case ( xm_wpxp_vm ) ! vm/vpwp budget terms
+
+      ! This is a diagnostic from inverting the matrix, not a budget
+      name_xm_ta = "vm_ta"
+      name_xm_ma = "vm_ma"
+      name_xm_pd = ""
+      name_xm_cl = ""
+      name_xm_matrix_condt_num = ""
+      name_wpxp_ma = "vpwp_ma"
+      name_wpxp_ta = "vpwp_ta"
+      name_wpxp_tp = "vpwp_tp"
+      name_wpxp_ac = "vpwp_ac"
+      name_wpxp_pr1 = "vpwp_pr1"
+      name_wpxp_pr2 = "vpwp_pr2"
+      name_wpxp_dp1 = "vpwp_dp1"
+      name_wpxp_pd = ""
+
+    case default  ! this includes the sclrm case
+
+      name_xm_ta = ""
+      name_xm_ma = ""
+      name_xm_pd = ""
+      name_xm_cl = ""
+      name_xm_matrix_condt_num = ""
+      name_wpxp_ma = ""
+      name_wpxp_ta = ""
+      name_wpxp_tp = ""
+      name_wpxp_ac = ""
+      name_wpxp_pr1 = ""
+      name_wpxp_pr2 = ""
+      name_wpxp_dp1 = ""
+      name_wpxp_pd = ""
+
+    end select
+
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzt
+      do i = 1, ngrdcol
+        k_xm = 2 * k
+        xm_old(i,k) = xm(i,k)
+        xm(i,k) = solution(i,k_xm)
+      end do
+    end do ! k=1..nzt
+    !$acc end parallel loop
+
+    ! Copy result into output arrays
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzm
+      do i = 1, ngrdcol
+        k_wpxp = 2 * k - 1
+        wpxp(i,k) = solution(i,k_wpxp)
+      end do
+    end do ! k=1..nzm
+    !$acc end parallel loop
+
+    if ( stats%l_sample ) then
+
+      !$acc update host( wm_zt, rcond, lhs_diff_zm, lhs_ma_zt, lhs_ma_zm, &
+      !$acc              lhs_ta_wpxp, lhs_tp, lhs_ta_xm, lhs_pr1, C7_Skw_fnc, xm, wpxp )
+
+      C7_Skw_fnc_zeros    = zero
+      C7_Skw_fnc_plus_one = C7_Skw_fnc + one
+
+      !$acc data copyin( C7_Skw_fnc_zeros, C7_Skw_fnc_plus_one ) &
+      !$acc     copyout( wpxp_ac, wpxp_pr2 )
+
+      ! Note:  To find the contribution of w'x' term ac,
+      !        substitute 0 for the C_7 skewness function input
+      !        to function wpxp_terms_ac_pr2_lhs.
+      call wpxp_terms_ac_pr2_lhs( nzm, nzt, ngrdcol, gr, C7_Skw_fnc_zeros, & ! intent(in)
+                                  wm_zt, gr%invrs_dzm,                     & ! intent(in)
+                                  wpxp_ac )                                  ! intent(out)
+
+      ! Note:  To find the contribution of w'x' term pr2,
+      !        add 1 to the C_7 skewness function input
+      !        to function wpxp_terms_ac_pr2_lhs.
+      call wpxp_terms_ac_pr2_lhs( nzm, nzt, ngrdcol, gr, C7_Skw_fnc_plus_one, & ! intent(in)
+                                  wm_zt, gr%invrs_dzm,                        & ! intent(in)
+                                  wpxp_pr2 )                                    ! intent(out)
+
+      !$acc end data
+
+    end if
+
+    if ( stats%l_sample ) then
+
+      ! Est. of the condition number of the mean/flux LHS matrix
+      ! Est. of the condition number of the mean/flux LHS matrix.
+      if ( var_on_stats_list( stats, name_xm_matrix_condt_num ) ) then
+        call stats_update( name_xm_matrix_condt_num, one / rcond, stats )
+      end if
+
+      ! Finalize implicit contributions for xm
+      ! Finalize implicit contributions for xm.
+      if ( .not. l_implemented) then
+        tmp_zt_stats(:,:) = zero
+        do k = 1, nzt
+          km1 = max( k-gr%grid_dir_indx, 1 )
+          kp1 = min( k+gr%grid_dir_indx, nzt )
+          do i = 1, ngrdcol
+            tmp_zt_stats(i,k) = (-lhs_ma_zt(2+gr%grid_dir_indx,i,k)) * xm(i,km1) &
+                              + (-lhs_ma_zt(2,i,k)) * xm(i,k) &
+                              + (-lhs_ma_zt(2-gr%grid_dir_indx,i,k)) * xm(i,kp1)
+          end do
+        end do
+        ! xm term ma is completely implicit; call stat_update_var_pt.
+        call stats_update( name_xm_ma, tmp_zt_stats, stats )
+      end if
+
+      tmp_zt_stats(:,:) = zero
+      do k = 1, nzt
+        do i = 1, ngrdcol
+          tmp_zt_stats(i,k) = (-lhs_ta_xm(2,i,k)) * wpxp(i,k) &
+                            + (-lhs_ta_xm(1,i,k)) * wpxp(i,k+1)
+        end do
+      end do
+      ! xm term ta is completely implicit; call stat_update_var_pt.
+      call stats_update( name_xm_ta, tmp_zt_stats, stats )
+
+      ! The wpxp loop runs between k = 2 and k = nz-1.  The value of wpxp
+      ! is set to specified values at both the lowest level, k = 1, and the
+      ! highest level, k = nz.  Thus, the statistical code will run from
+      ! levels 2 through nz-1.
+      ! Finalize implicit contributions for wpxp
+      ! Finalize implicit contributions for wpxp.
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        km1 = max( k-gr%grid_dir_indx, 1 )
+        kp1 = min( k+gr%grid_dir_indx, nzm )
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = (-lhs_ma_zm(2+gr%grid_dir_indx,i,k)) * wpxp(i,km1) &
+                            + (-lhs_ma_zm(2,i,k)) * wpxp(i,k) &
+                            + (-lhs_ma_zm(2-gr%grid_dir_indx,i,k)) * wpxp(i,kp1)
+        end do
+      end do
+      ! w'x' term ma is completely implicit; call stat_update_var_pt.
+      call stats_update( name_wpxp_ma, tmp_zm_stats, stats )
+
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        km1 = max( k-gr%grid_dir_indx, 1 )
+        kp1 = min( k+gr%grid_dir_indx, nzm )
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = (-gamma_over_implicit_ts * &
+                               lhs_ta_wpxp(2+gr%grid_dir_indx,i,k)) * wpxp(i,km1) &
+                            + (-gamma_over_implicit_ts*lhs_ta_wpxp(2,i,k)) * wpxp(i,k) &
+                            + (-gamma_over_implicit_ts * &
+                               lhs_ta_wpxp(2-gr%grid_dir_indx,i,k)) * wpxp(i,kp1)
+        end do
+      end do
+      ! w'x' term ta has implicit and explicit components.
+      call stats_finalize_budget( name_wpxp_ta, tmp_zm_stats, stats )
+
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = (-lhs_tp(2,i,k)) * xm(i,k-1) &
+                            + (-lhs_tp(1,i,k)) * xm(i,k)
+        end do
+      end do
+      ! w'x' term tp is completely implicit; call stat_update_var_pt.
+      call stats_update( name_wpxp_tp, tmp_zm_stats, stats )
+
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = -wpxp_ac(i,k) * wpxp(i,k)
+        end do
+      end do
+      ! w'x' term ac is completely implicit; call stat_update_var_pt.
+      call stats_update( name_wpxp_ac, tmp_zm_stats, stats )
+
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = (-gamma_over_implicit_ts*lhs_pr1(i,k)) * wpxp(i,k)
+        end do
+      end do
+      ! w'x' term pr1 is normally completely implicit.  However, due to the
+      ! RHS contribution from the "over-implicit" weighted time step,
+      ! w'x' term pr1 has both implicit and explicit components.
+      ! w'x' term pr1 has both implicit and explicit components;
+      ! call stat_end_update_pt.
+      ! Note:  An "over-implicit" weighted time step is applied to this term.
+      !        A weighting factor of greater than 1 may be used to make the
+      !        term more numerically stable (see note above for LHS turbulent
+      !        advection (ta) term).
+      call stats_finalize_budget( name_wpxp_pr1, tmp_zm_stats, stats )
+
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = -wpxp_pr2(i,k) * wpxp(i,k)
+        end do
+      end do
+      ! w'x' pr2 is fully implicit in this solve path.
+      call stats_update( name_wpxp_pr2, tmp_zm_stats, stats )
+
+      tmp_zm_stats(:,:) = zero
+      do k = 2, nzm-1
+        km1 = max( k-gr%grid_dir_indx, 1 )
+        kp1 = min( k+gr%grid_dir_indx, nzm )
+        do i = 1, ngrdcol
+          tmp_zm_stats(i,k) = (-lhs_diff_zm(2+gr%grid_dir_indx,i,k)) * wpxp(i,km1) &
+                            + (-lhs_diff_zm(2,i,k)) * wpxp(i,k) &
+                            + (-lhs_diff_zm(2-gr%grid_dir_indx,i,k)) * wpxp(i,kp1)
+        end do
+      end do
+      ! w'x' term dp1 is completely implicit; call stat_update_var_pt.
+      call stats_update( name_wpxp_dp1, tmp_zm_stats, stats )
+
+    end if
+
+
+    ! Apply a monotonic turbulent flux limiter to xm/w'x'.
+    if ( ( l_mono_flux_lim_thlm .and. solve_type == xm_wpxp_thlm ) .or. &
+         ( l_mono_flux_lim_rtm .and. solve_type == xm_wpxp_rtm ) .or. &
+         ( l_mono_flux_lim_um .and. solve_type == xm_wpxp_um ) .or. &
+         ( l_mono_flux_lim_vm .and. solve_type == xm_wpxp_vm ) ) then
+
+      call monotonic_turbulent_flux_limit( nzm, nzt, ngrdcol, gr, solve_type, dt, & ! intent(in)
+                                           xm_old, xp2, wm_zt, xm_forcing, & ! intent(in)
+                                           rho_ds_zm, rho_ds_zt, & ! intent(in)
+                                           invrs_rho_ds_zm, invrs_rho_ds_zt, & ! intent(in)
+                                           xp2_threshold, xm_tol, l_implemented, & ! intent(in)
+                                           low_lev_effect, high_lev_effect, & ! intent(in)
+                                           tridiag_solve_method, & ! intent(in)
+                                           l_upwind_xm_ma, & ! intent(in)
+                                           l_mono_flux_lim_spikefix, & ! intent(in)
+                                           stats,         & ! intent(inout)
+                                           xm, wpxp, err_info ) ! intent(inout)
+
+      if ( clubb_at_least_debug_level_api( 0 ) ) then
+        if ( any(err_info%err_code == clubb_fatal_error) ) then
+          write(fstderr, *) err_info%err_header_global
+          write(fstderr,*) "calling monotonic_turbulent_flux_limit in xm_wpxp_clipping_and_stats"
+          return
+        endif
+      endif
+
+    end if ! l_mono_flux_lim
+
+    ! Apply a flux limiting positive definite scheme if the solution
+    ! for the mean field is negative and we're determining total water
+    if ( solve_type == xm_wpxp_rtm .and. l_pos_def ) then
+
+      !$acc update host( xm, xm_old, wpxp )
+
+      ! If any xm values are negative and the values at the previous
+      ! timestep were all non-negative, then call pos_definite_adj
+      if ( any( xm(:,:) < zero ) .and. .not. any( xm_old(:,:) < zero ) ) then
+
+        call pos_definite_adj( nzm, nzt, ngrdcol, gr, dt, & ! intent(in)
+                               xm, wpxp, xm_old,          & ! intent(inout)
+                               xm_pd, wpxp_pd )             ! intent(out)
+      end if
+
+      !$acc update device( xm, wpxp, xm_old )
+
+      if ( stats%l_sample ) then
+        !$acc update host( wpxp_pd, xm_pd )
+        call stats_update( name_wpxp_pd, wpxp_pd, stats )
+        call stats_update( name_xm_pd, xm_pd, stats )
+      end if
+
+    end if ! l_pos_def and solve_type == "rtm" and rtm <n+1> less than 0
+
+    ! For stats purposes
+    if ( stats%l_sample ) then
+      ! Computed value before clipping
+      ! Computed value before clipping.
+      call stats_begin_budget( name_xm_cl, xm / dt, stats )
+    end if
+
+    if ( fill_holes_type /= 0 &
+         .and. solve_type /= xm_wpxp_um .and. solve_type /= xm_wpxp_vm  ) then
+
+      if ( clubb_at_least_debug_level_api( 3 ) ) then
+
+        !$acc update host( xm )
+
+        if ( any( xm < xm_threshold) ) then
+
+          select case ( solve_type )
+          case ( xm_wpxp_rtm )
+            solve_type_str = "rtm"
+          case ( xm_wpxp_thlm )
+            solve_type_str = "thlm"
+          case default
+            solve_type_str = "scalars"
+          end select
+
+          do i = 1, ngrdcol
+            do k = 1, nzt
+              if ( xm(i,k) < xm_threshold ) then
+                write(fstderr,*) solve_type_str//" < ", xm_threshold, &
+                  " in advance_xm_wpxp_module at k= ", k, "i=", i
+              end if
+            end do
+          end do
+
+        end if
+      end if
+
+      ! upper_hf_level = nz since we are filling the zt levels
+      call fill_holes_vertical_api( nzt, ngrdcol, xm_threshold,           & ! In
+                                    gr%k_lb_zt, gr%k_ub_zt,               & ! In
+                                    gr%dzt, rho_ds_zt, gr%grid_dir_indx,  & ! In
+                                    fill_holes_type,                       & ! In
+                                    xm )                                    ! InOut
+
+    end if
+
+    if ( stats%l_sample ) then
+        call stats_finalize_budget( name_xm_cl, xm / dt, stats )
+    end if
+
+    ! Clipping for w'x'
+    ! Clipping w'x' at each vertical level, based on the
+    ! correlation of w and x at each vertical level, such that:
+    ! corr_(w,x) = w'x' / [ sqrt(w'^2) * sqrt(x'^2) ];
+    ! -1 <= corr_(w,x) <= 1.
+    ! Since w'^2, x'^2, and w'x' are updated in different places
+    ! from each other, clipping for w'x' has to be done three times
+    ! (three times each for w'r_t', w'th_l', and w'sclr').  This is
+    ! the second instance of w'x' clipping.
+
+    ! Compute a slightly larger value of rt'^2 for clipping purposes.  This was
+    ! added to prevent a situation in which both the variance and flux are small
+    ! and the simulation gets "stuck" at the rt_tol^2 value.
+    ! See ticket #389 on the CLUBB TRAC for further details.
+    ! -dschanen 10 Jan 2011
+    if ( l_enable_relaxed_clipping ) then
+      if ( solve_type == xm_wpxp_rtm ) then
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            xp2_relaxed(i,k) = max( 1e-7_core_rknd , xp2(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+      else if ( solve_type == xm_wpxp_thlm ) then
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            xp2_relaxed(i,k) = max( 0.01_core_rknd, xp2(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+      else ! This includes the passive scalars
+
+        !$acc parallel loop gang vector collapse(2) default(present)
+        do k = 1, nzm
+          do i = 1, ngrdcol
+            xp2_relaxed(i,k) = max( 1e-7_core_rknd , xp2(i,k) )
+          end do
+        end do
+        !$acc end parallel loop
+
+      end if
+
+    else  ! Don't relax clipping
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 1, nzm
+        do i = 1, ngrdcol
+          xp2_relaxed(i,k) = xp2(i,k)
+        end do
+      end do
+      !$acc end parallel loop
+
+    end if
+
+    ! Use solve_type to find solve_type_cl, which is used
+    ! in subroutine clip_covar.
+    select case ( solve_type )
+    case ( xm_wpxp_rtm )
+      solve_type_cl = clip_wprtp
+      wpxp_cl_max = wprtp_cl_max
+    case ( xm_wpxp_thlm )
+      solve_type_cl = clip_wpthlp
+      wpxp_cl_max = wpthlp_cl_max
+    case ( xm_wpxp_um )
+      solve_type_cl = clip_upwp
+      wpxp_cl_max = upwp_cl_max
+    case ( xm_wpxp_vm )
+      solve_type_cl = clip_vpwp
+      wpxp_cl_max = vpwp_cl_max
+    case default
+      solve_type_cl = clip_wpsclrp
+      wpxp_cl_max = 0
+    end select
+
+    if ( present( wpxp_cl_num ) ) then
+      if ( stats%l_sample ) then
+        !$acc update host( wpxp )
+        if ( solve_type_cl == clip_wprtp ) then
+          if ( wpxp_cl_num == 0 ) then
+            call stats_begin_budget( "wprtp_cl", wpxp / dt, stats )
+          else
+            call stats_update_budget( "wprtp_cl", -wpxp / dt, stats )
+          end if
+        elseif ( solve_type_cl == clip_wpthlp ) then
+          if ( wpxp_cl_num == 0 ) then
+            call stats_begin_budget( "wpthlp_cl", wpxp / dt, stats )
+          else
+            call stats_update_budget( "wpthlp_cl", -wpxp / dt, stats )
+          end if
+        elseif ( solve_type_cl == clip_upwp ) then
+          if ( wpxp_cl_num == 0 ) then
+            call stats_begin_budget( "upwp_cl", wpxp / dt, stats )
+          else
+            call stats_update_budget( "upwp_cl", -wpxp / dt, stats )
+          end if
+        elseif ( solve_type_cl == clip_vpwp ) then
+          if ( wpxp_cl_num == 0 ) then
+            call stats_begin_budget( "vpwp_cl", wpxp / dt, stats )
+          else
+            call stats_update_budget( "vpwp_cl", -wpxp / dt, stats )
+          end if
+        end if
+      end if
+    end if
+
+    if ( solve_type /= xm_wpxp_um .and. solve_type /= xm_wpxp_vm ) then
+      if ( present( wpxp_cl_num ) ) wpxp_cl_num = wpxp_cl_num + 1
+      call clip_covar( nzm, ngrdcol, solve_type_cl, wp2, xp2_relaxed, & ! In
+                       wpxp, wpxp_chnge )                              ! In/Out
+      if ( present( wpxp_cl_num ) .and. stats%l_sample ) then
+        !$acc update host( wpxp )
+        if ( solve_type_cl == clip_wprtp ) then
+          if ( wpxp_cl_num == wpxp_cl_max ) then
+            call stats_finalize_budget( "wprtp_cl", wpxp / dt, stats )
+          else
+            call stats_update_budget( "wprtp_cl", wpxp / dt, stats )
+          end if
+        elseif ( solve_type_cl == clip_wpthlp ) then
+          if ( wpxp_cl_num == wpxp_cl_max ) then
+            call stats_finalize_budget( "wpthlp_cl", wpxp / dt, stats )
+          else
+            call stats_update_budget( "wpthlp_cl", wpxp / dt, stats )
+          end if
+        end if
+      end if
+    else ! clipping for upwp or vpwp
+
+      if ( l_tke_aniso ) then
+        if ( present( wpxp_cl_num ) ) wpxp_cl_num = wpxp_cl_num + 1
+        call clip_covar( nzm, ngrdcol, solve_type_cl, wp2, xp2,        & ! In
+                         wpxp, wpxp_chnge )                              ! In/Out
+        if ( present( wpxp_cl_num ) .and. stats%l_sample ) then
+          !$acc update host( wpxp )
+          if ( solve_type_cl == clip_upwp ) then
+            if ( wpxp_cl_num == wpxp_cl_max ) then
+              call stats_finalize_budget( "upwp_cl", wpxp / dt, stats )
+            else
+              call stats_update_budget( "upwp_cl", wpxp / dt, stats )
+            end if
+          elseif ( solve_type_cl == clip_vpwp ) then
+            if ( wpxp_cl_num == wpxp_cl_max ) then
+              call stats_finalize_budget( "vpwp_cl", wpxp / dt, stats )
+            else
+              call stats_update_budget( "vpwp_cl", wpxp / dt, stats )
+            end if
+          end if
+        end if
+      else
+        if ( present( wpxp_cl_num ) ) wpxp_cl_num = wpxp_cl_num + 1
+        call clip_covar( nzm, ngrdcol, solve_type_cl, wp2, wp2,        & ! In
+                         wpxp, wpxp_chnge )                              ! In/Out
+        if ( present( wpxp_cl_num ) .and. stats%l_sample ) then
+          !$acc update host( wpxp )
+          if ( solve_type_cl == clip_upwp ) then
+            if ( wpxp_cl_num == wpxp_cl_max ) then
+              call stats_finalize_budget( "upwp_cl", wpxp / dt, stats )
+            else
+              call stats_update_budget( "upwp_cl", wpxp / dt, stats )
+            end if
+          elseif ( solve_type_cl == clip_vpwp ) then
+            if ( wpxp_cl_num == wpxp_cl_max ) then
+              call stats_finalize_budget( "vpwp_cl", wpxp / dt, stats )
+            else
+              call stats_update_budget( "vpwp_cl", wpxp / dt, stats )
+            end if
+          end if
+        end if
+       end if ! l_tke_aniso
+    end if ! solve_type /= xm_wpxp_um .and. solve_type /= xm_wpxp_vm
+
+    ! Adjusting xm based on clipping for w'x'.
+    if ( l_clip_turb_adv ) then
+      call xm_correction_wpxp_cl( nzm, nzt, ngrdcol, solve_type, dt, & ! intent(in)
+                                  wpxp_chnge, gr%invrs_dzt,          & ! intent(in)
+                                  stats,                             & ! intent(inout)
+                                  xm )                                 ! intent(inout)
+    end if
+
+    !$acc exit data delete( xm_old, wpxp_pd, xm_pd, wpxp_chnge, xp2_relaxed )
+
+    return
+
+  end subroutine xm_wpxp_clipping_and_stats
+
+  !=============================================================================
+  subroutine xm_term_ta_lhs( nzm, nzt, ngrdcol, gr, &
+                             rho_ds_zm, invrs_rho_ds_zt, &
+                             lhs_ta_xm )
+
+    ! Description:
+    ! Turbulent advection of xm:  implicit portion of the code.
+    !
+    ! The d(xm)/dt equation contains a turbulent advection term:
+    !
+    ! - (1/rho_ds) * d( rho_ds * w'x' )/dz.
+    !
+    ! This term is solved for completely implicitly, such that:
+    !
+    ! - (1/rho_ds) * d( rho_ds * w'x'(t+1) )/dz.
+    !
+    ! Note:  When the term is brought over to the left-hand side, the sign
+    !        is reversed and the leading "-" in front of the term is changed
+    !        to a "+".
+    !
+    ! The timestep index (t+1) means that the value of w'x' being used is from
+    ! the next timestep, which is being advanced to in solving the d(xm)/dt and
+    ! d(w'x')/dt equations.
+    !
+    ! This term is discretized as follows:
+    !
+    ! While the values of xm are found on the thermodynamic levels, the values
+    ! of w'x' are found on the momentum levels.  Additionally, the values of
+    ! rho_ds_zm are found on the momentum levels, and the values of
+    ! invrs_rho_ds_zt are found on the thermodynamic levels.  On the momentum
+    ! levels, the values of rho_ds_zm are multiplied by the values of w'x'.  The
+    ! derivative of (rho_ds_zm * w'x') is taken over the intermediate (central)
+    ! thermodynamic level, where it is multiplied by invrs_rho_ds_zt, yielding
+    ! the desired results.
+    !
+    ! =====rho_ds_zm=====wpxp================================== m(k+1)
+    !
+    ! ------invrs_rho_ds_zt--------d(rho_ds*wpxp)/dz----------- t(k)
+    !
+    ! =====rho_ds_zm=====wpxp================================== m(k)
+    !
+    ! The vertical indices m(k+1), t(k), and m(k) correspond with altitudes
+    ! zm(k+1), zt(k), and zm(k), respectively.  The letter "t" is used for
+    ! thermodynamic levels and the letter "m" is used for momentum levels.
+    !
+    ! invrs_dzt(k) = 1 / ( zm(k+1) - zm(k) )
+
+    ! References:
+    !-----------------------------------------------------------------------
+
+    use grid_class, only:  &
+        grid ! Type
+
+    use clubb_precision, only: &
+        core_rknd    ! Variable(s)
+
+    implicit none
+
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    type (grid), intent(in) :: gr
+
+    ! Constant parameters
+    integer, parameter :: &
+      kp1_mdiag = 1,  & ! Momentum superdiagonal index.
+      k_mdiag   = 2     ! Momentum subdiagonal index.
+
+    ! Input Variables
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      rho_ds_zm          ! Dry, static density at momentum levels     [kg/m^3]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      invrs_rho_ds_zt    ! Inverse dry, static density at thermo levs [m^3/kg]
+
+    ! Return Variable
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzt), intent(out) :: &
+      lhs_ta_xm    ! LHS coefficient of xm turbulent advection  [1/m]
+
+    ! Local Variable
+    integer :: i, k    ! Vertical level index
+
+    ! Calculate term at all grid levels.
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzt
+      do i = 1, ngrdcol
+
+        ! Momentum superdiagonal [ x wpxp(k+1,<t+1>) ]
+        lhs_ta_xm(kp1_mdiag,i,k) = + invrs_rho_ds_zt(i,k) &
+                                     * gr%invrs_dzt(i,k) * rho_ds_zm(i,k+1)
+
+        ! Momentum subdiagonal [ x wpxp(k,<t+1>) ]
+        lhs_ta_xm(k_mdiag,i,k) = - invrs_rho_ds_zt(i,k) &
+                                   * gr%invrs_dzt(i,k) * rho_ds_zm(i,k)
+
+      end do
+    end do ! k = 1, nzt
+    !$acc end parallel loop
+
+    return
+
+  end subroutine xm_term_ta_lhs
+
+  !=============================================================================
+  subroutine wpxp_term_tp_lhs( nzm, ngrdcol, gr, wp2, &
+                               lhs_tp )
+
+    ! Description:
+    ! Turbulent production of w'x':  implicit portion of the code.
+    !
+    ! The d(w'x')/dt equation contains a turbulent production term:
+    !
+    ! - w'^2 d(xm)/dz.
+    !
+    ! This term is solved for completely implicitly, such that:
+    !
+    ! - w'^2 * d( xm(t+1) )/dz.
+    !
+    ! Note:  When the term is brought over to the left-hand side, the sign
+    !        is reversed and the leading "-" in front of the term is changed
+    !        to a "+".
+    !
+    ! The timestep index (t+1) means that the value of xm being used is from the
+    ! next timestep, which is being advanced to in solving the d(w'x')/dt and
+    ! d(xm)/dt equations.
+    !
+    ! This term is discretized as follows:
+    !
+    ! The values of xm are found on thermodynamic levels, while the values of
+    ! w'^2 are found on momentum levels.  The derivative of xm is taken over the
+    ! intermediate (central) momentum level, where it is multiplied by w'^2,
+    ! yielding the desired result.
+    !
+    ! ---------------------------xm---------------------------- t(k)
+    !
+    ! ==========wp2=====================d(xm)/dz=============== m(k)
+    !
+    ! ---------------------------xm---------------------------- t(k-1)
+    !
+    ! The vertical indices t(k), m(k), and t(k-1) correspond with altitudes
+    ! zt(k), zm(k), and zt(k-1), respectively.  The letter "t" is used for
+    ! thermodynamic levels and the letter "m" is used for momentum levels.
+    !
+    ! invrs_dzm(k) = 1 / ( zt(k) - zt(k-1) )
+
+    ! References:
+    !-----------------------------------------------------------------------
+
+    use grid_class, only:  &
+        grid ! Type
+
+    use constants_clubb, only: &
+        zero    ! Constant(s)
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    implicit none
+
+    integer, intent(in) :: &
+      nzm, &
+      ngrdcol
+
+    type (grid), intent(in) :: gr
+
+    ! Constant parameters
+    integer, parameter :: &
+      k_tdiag = 1,    & ! Thermodynamic superdiagonal index.
+      km1_tdiag = 2     ! Thermodynamic subdiagonal index.
+
+    ! Input Variables
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      wp2  ! w'^2                       [m^2/s^2]
+
+    ! Return Variable
+    real( kind = core_rknd ), dimension(ndiags2,ngrdcol,nzm), intent(out) :: &
+      lhs_tp    ! LHS coefficient of xm for turbulent production  [1/s]
+
+    ! Local Variable
+    integer :: i, k  ! Vertical level index
+
+    ! Set lower boundary to 0
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      lhs_tp(1,i,gr%k_lb_zm) = zero
+      lhs_tp(2,i,gr%k_lb_zm) = zero
+    end do
+    !$acc end parallel loop
+
+    ! Calculate term at all interior grid levels.
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+
+       ! Thermodynamic superdiagonal [ x xm(k,<t+1>) ]
+       lhs_tp(k_tdiag,i,k)   = + wp2(i,k) * gr%invrs_dzm(i,k)
+
+       ! Thermodynamic subdiagonal [ x xm(k-1,<t+1>) ]
+       lhs_tp(km1_tdiag,i,k) = - wp2(i,k) * gr%invrs_dzm(i,k)
+
+      end do
+    end do ! k = 2, nzm-1
+    !$acc end parallel loop
+
+    ! Set upper boundary to 0
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      lhs_tp(1,i,gr%k_ub_zm) = 0.0_core_rknd
+      lhs_tp(2,i,gr%k_ub_zm) = 0.0_core_rknd
+    end do
+    !$acc end parallel loop
+
+    return
+
+  end subroutine wpxp_term_tp_lhs
+
+  !=============================================================================
+  subroutine wpxp_terms_ac_pr2_lhs( nzm, nzt, ngrdcol, gr, C7_Skw_fnc, &
+                                    wm_zt, invrs_dzm, &
+                                    lhs_ac_pr2  )
+
+    ! Description:
+    ! Accumulation of w'x' and w'x' pressure term 2:  implicit portion of the
+    ! code.
+    !
+    ! The d(w'x')/dt equation contains an accumulation term:
+    !
+    ! - w'x' dw/dz;
+    !
+    ! and pressure term 2:
+    !
+    ! + C_7 w'x' dw/dz.
+    !
+    ! Both the w'x' accumulation term and pressure term 2 are completely
+    ! implicit.  The accumulation term and pressure term 2 are combined and
+    ! solved together as:
+    !
+    ! - ( 1 - C_7 ) * w'x'(t+1) * dw/dz.
+    !
+    ! Note:  When the term is brought over to the left-hand side, the sign
+    !        is reversed and the leading "-" in front of the term is changed
+    !        to a "+".
+    !
+    ! The timestep index (t+1) means that the value of w'x' being used is from
+    ! the next timestep, which is being advanced to in solving the d(w'x')/dt
+    ! equation.
+    !
+    ! The terms are discretized as follows:
+    !
+    ! The values of w'x' are found on momentum levels, while the values of wm_zt
+    ! (mean vertical velocity on thermodynamic levels) are found on
+    ! thermodynamic levels.  The vertical derivative of wm_zt is taken over the
+    ! intermediate (central) momentum level.  It is then multiplied by w'x'
+    ! (implicitly calculated at timestep (t+1)) and the coefficients to yield
+    ! the desired results.
+    !
+    ! -------wm_zt--------------------------------------------- t(k)
+    !
+    ! ===============d(wm_zt)/dz============wpxp=============== m(k)
+    !
+    ! -------wm_zt--------------------------------------------- t(k-1)
+    !
+    ! The vertical indices t(k), m(k), and t(k-1) correspond with altitudes
+    ! zt(k), zm(k), and zt(k-1), respectively.  The letter "t" is used for
+    ! thermodynamic levels and the letter "m" is used for momentum levels.
+    !
+    ! invrs_dzm(k) = 1 / ( zt(k) - zt(k-1) )
+
+    ! References:
+    !-----------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid   ! Type(s)
+
+    use constants_clubb, only: &
+        one,  & ! Constant(s)
+        zero
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    implicit none
+
+    ! Input Variables
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    type( grid ), target, intent(in) :: &
+      gr
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      C7_Skw_fnc,  & ! C_7 parameter with Sk_w applied              [-]
+      invrs_dzm      ! Inverse of grid spacing                      [1/m]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      wm_zt          ! w wind component on thermodynamic levels     [m/s]
+
+    ! Return Variable
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(out) :: &
+      lhs_ac_pr2    ! LHS coefficient of accumulation and pressure term 2 [1/s]
+
+    ! Local Variable
+    integer :: i, k    ! Vertical level index
+
+    ! Set lower boundary to 0
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      lhs_ac_pr2(i,gr%k_lb_zm) = zero
+    end do
+    !$acc end parallel loop
+
+    ! Calculate term at all interior grid levels.
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+        ! Momentum main diagonal: [ x wpxp(k,<t+1>) ]
+        lhs_ac_pr2(i,k) = ( one - C7_Skw_fnc(i,k) ) &
+                          * invrs_dzm(i,k) * ( wm_zt(i,k) - wm_zt(i,k-1) )
+      end do
+    end do ! k = 2, gr%nzm-1
+    !$acc end parallel loop
+
+    ! Set upper boundary to 0
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      lhs_ac_pr2(i,gr%k_ub_zm) = zero
+    end do
+    !$acc end parallel loop
+
+    return
+
+  end subroutine wpxp_terms_ac_pr2_lhs
+
+  !=============================================================================
+  subroutine wpxp_term_pr1_lhs( nzm, ngrdcol, gr, C6rt_Skw_fnc, &
+                                C6thl_Skw_fnc, C7_Skw_fnc, &
+                                invrs_tau_C6_zm, l_scalar_calc, &
+                                lhs_pr1_wprtp, lhs_pr1_wpthlp, &
+                                lhs_pr1_wpsclrp )
+
+    ! Description
+    ! Pressure term 1 for w'x':  implicit portion of the code.
+    !
+    ! The d(w'x')/dt equation contains pressure term 1:
+    !
+    ! - ( C_6 / tau_m ) w'x'.
+    !
+    ! This term is solved for completely implicitly, such that:
+    !
+    ! - ( C_6 / tau_m ) w'x'(t+1)
+    !
+    ! Note:  When the term is brought over to the left-hand side, the sign
+    !        is reversed and the leading "-" in front of the term is changed
+    !        to a "+".
+    !
+    ! The timestep index (t+1) means that the value of w'x' being used is from
+    ! the next timestep, which is being advanced to in solving the d(w'x')/dt
+    ! equation.
+    !
+    ! The values of w'x' are found on the momentum levels.  The values of the
+    ! C_6 skewness function and time-scale tau_m are also found on the momentum
+    ! levels.
+    !
+    !-----------------------------------------------------------------------
+
+    use grid_class, only:  &
+        grid ! Type
+
+    use constants_clubb, only: &
+        zero  ! Constant(s)
+
+    use clubb_precision, only: &
+        core_rknd    ! Variable(s)
+
+    implicit none
+
+    integer, intent(in) :: &
+      nzm, &
+      ngrdcol
+
+    type (grid), target, intent(in) :: &
+      gr
+
+    !--------------------------- Input Variables ---------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      C6rt_Skw_fnc,  & ! C_6rt parameter with Sk_w applied        [-]
+      C6thl_Skw_fnc, & ! C_6thl parameter with Sk_w applied       [-]
+      C7_Skw_fnc,    & ! C_7 parameter with Sk_w applied          [-]
+      invrs_tau_C6_zm  ! Inverse time-scale tau at momentum levels   [1/s]
+
+    logical, intent(in) :: &
+      l_scalar_calc   ! True if sclr_dim > 0
+
+    !--------------------------- Output Variables ---------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(out) :: &
+      lhs_pr1_wprtp,   & ! LHS coefficient for w'r_t' pressure term 1   [1/s]
+      lhs_pr1_wpthlp,  & ! LHS coefficient for w'thl' pressure term 1   [1/s]
+      lhs_pr1_wpsclrp    ! LHS coefficient for w'sclr' pressure term 1  [1/s]
+
+    !--------------------------- Local Variables ---------------------------
+    integer :: i, k
+
+    !--------------------------- Begin Code ---------------------------
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+
+        ! Momentum main diagonals: [ x wpxp(k,<t+1>) ]
+        lhs_pr1_wprtp(i,k) = C6rt_Skw_fnc(i,k) * invrs_tau_C6_zm(i,k)
+
+        ! Momentum main diagonals: [ x wpxp(k,<t+1>) ]
+        lhs_pr1_wpthlp(i,k) = C6thl_Skw_fnc(i,k) * invrs_tau_C6_zm(i,k)
+
+      end do
+    end do
+    !$acc end parallel loop
+
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+
+      ! Set lower boundary to 0
+      lhs_pr1_wprtp(i,gr%k_lb_zm) = zero
+
+      ! Set upper boundary to 0
+      lhs_pr1_wprtp(i,gr%k_ub_zm) = zero
+
+      ! Set lower boundary to 0
+      lhs_pr1_wpthlp(i,gr%k_lb_zm) = zero
+
+      ! Set upper boundary to 0
+      lhs_pr1_wpthlp(i,gr%k_ub_zm) = zero
+
+    end do
+    !$acc end parallel loop
+
+    if ( l_scalar_calc ) then
+
+      !$acc parallel loop gang vector collapse(2) default(present)
+      do k = 2, nzm-1
+        do i = 1, ngrdcol
+
+          ! Momentum main diagonals: [ x wpxp(k,<t+1>) ]
+          lhs_pr1_wpsclrp(i,k) = C7_Skw_fnc(i,k) * invrs_tau_C6_zm(i,k)
+
+        end do
+      end do
+      !$acc end parallel loop
+
+      !$acc parallel loop gang vector default(present)
+      do i = 1, ngrdcol
+
+        ! Set lower boundary to 0
+        lhs_pr1_wpsclrp(i,gr%k_lb_zm) = zero
+
+        ! Set upper boundary to 0
+        lhs_pr1_wpsclrp(i,gr%k_ub_zm) = zero
+
+      end do
+      !$acc end parallel loop
+
+    endif ! l_scalar_calc
+
+    return
+
+  end subroutine wpxp_term_pr1_lhs
+
+  !=============================================================================
+  subroutine wpxp_terms_bp_pr3_rhs( nzm, ngrdcol, gr, C7_Skw_fnc, thv_ds_zm, xpthvp, &
+                                    rhs_bp_pr3 )
+
+    ! Description:
+    ! Buoyancy production of w'x' and w'x' pressure term 3:  explicit portion of
+    ! the code.
+    !
+    ! The d(w'x')/dt equation contains a buoyancy production term:
+    !
+    ! + (g/thv_ds) x'th_v';
+    !
+    ! and pressure term 3:
+    !
+    ! - C_7 (g/thv_ds) x'th_v'.
+    !
+    ! Both the w'x' buoyancy production term and pressure term 3 are completely
+    ! explicit.  The buoyancy production term and pressure term 3 are combined
+    ! and solved together as:
+    !
+    ! + ( 1 - C_7 ) * (g/thv_ds) * x'th_v'.
+
+    ! References:
+    !-----------------------------------------------------------------------
+
+    use grid_class, only: &
+        grid    ! Type(s)
+
+    use constants_clubb, only: & ! Constants(s)
+        grav, & ! Gravitational acceleration [m/s^2]
+        one,  &
+        zero
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    implicit none
+
+    integer, intent(in) :: &
+      nzm, &
+      ngrdcol
+
+    type (grid), target, intent(in) :: &
+      gr
+
+    !---------------------------- Input Variables ----------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      C7_Skw_fnc,  & ! C_7 parameter with Sk_w applied       [-]
+      thv_ds_zm,   & ! Dry, base-state theta_v on mom. levs. [K]
+      xpthvp         ! x'th_v'                               [K {xm units}]
+
+    !---------------------------- Output Variables ----------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(out) :: &
+      rhs_bp_pr3    ! RHS portion of bouyancy prod and pressure term 3
+
+    !---------------------------- Local Variables ----------------------------
+    integer :: i, k    ! Vertical level index
+
+    !---------------------------- Begin Code ----------------------------
+
+    ! Set lower boundary to 0
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      rhs_bp_pr3(i,gr%k_lb_zm) = zero
+    end do
+
+    ! Calculate term at all interior grid levels.
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+        rhs_bp_pr3(i,k) = ( grav / thv_ds_zm(i,k) ) * ( one - C7_Skw_fnc(i,k) ) * xpthvp(i,k)
+      end do
+    end do ! k = 2, nzm-1
+
+    ! Set upper boundary to 0
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      rhs_bp_pr3(i,gr%k_ub_zm) = zero
+    end do
+
+    return
+
+  end subroutine wpxp_terms_bp_pr3_rhs
+
+  !=============================================================================
+  subroutine xm_correction_wpxp_cl( nzm, nzt, ngrdcol, solve_type, dt, &
+                                    wpxp_chnge, invrs_dzt, &
+                                    stats,         &
+                                    xm )
+
+    ! Description:
+    ! Corrects the value of xm if w'x' needed to be clipped, for xm is partially
+    ! based on the derivative of w'x' with respect to altitude.
+    !
+    ! The time-tendency equation for xm is:
+    !
+    ! d(xm)/dt = -w d(xm)/dz - d(w'x')/dz + d(xm)/dt|_ls;
+    !
+    ! where d(xm)/dt|_ls is the rate of change of xm over time due to radiation,
+    ! microphysics, and/or any other large-scale forcing(s).
+    !
+    ! The time-tendency equation for xm is solved in conjunction with the
+    ! time-tendency equation for w'x'.  Both equations are solved together in a
+    ! semi-implicit manner.  However, after both equations have been solved (and
+    ! thus both xm and w'x' have been advanced to the next timestep with
+    ! timestep index {t+1}), the value of covariance w'x' may be clipped at any
+    ! level in order to prevent the correlation of w and x from becoming greater
+    ! than 1 or less than -1.
+    !
+    ! The correlation between w and x is:
+    !
+    ! corr_(w,x) = w'x' / [ sqrt(w'^2) * sqrt(x'^2) ].
+    !
+    ! The correlation must always have a value between -1 and 1, such that:
+    !
+    ! -1 <= corr_(w,x) <= 1.
+    !
+    ! Therefore, there is an upper limit on w'x', such that:
+    !
+    ! w'x' <=  [ sqrt(w'^2) * sqrt(x'^2) ];
+    !
+    ! and a lower limit on w'x', such that:
+    !
+    ! w'x' >= -[ sqrt(w'^2) * sqrt(x'^2) ].
+    !
+    ! The aforementioned time-tendency equation for xm is based on the value of
+    ! w'x' without being clipped (w'x'{t+1}_unclipped), such that:
+    !
+    ! d(xm)/dt = -w d(xm{t+1})/dz - d(w'x'{t+1}_unclipped)/dz + d(xm{t})/dt|_ls;
+    !
+    ! where the both the mean advection term, -w d(xm{t+1})/dz, and the
+    ! turbulent advection term, -d(w'x'{t+1}_unclipped)/dz, are solved
+    ! completely implicitly.  The xm forcing term, +d(xm{t})/dt|_ls, is solved
+    ! completely explicitly.
+    !
+    ! However, if w'x' needs to be clipped after being advanced one timestep,
+    ! then xm needs to be altered to reflect the fact that w'x' has a different
+    ! value than the value used while both were being solved together.  Ideally,
+    ! the xm time-tendency equation that should be used is:
+    !
+    ! d(xm)/dt = -w d(xm{t+1})/dz - d(w'x'{t+1}_clipped)/dz + d(xm{t})/dt|_ls.
+    !
+    ! However, w'x'{t+1}_clipped isn't known until after the w'x' and xm
+    ! equations have been solved together.  However, a proper adjuster can be
+    ! applied to xm through the use of the following relationship:
+    !
+    ! w'x'{t+1}_clipped = w'x'{t+1}_unclipped + w'x'{t+1}_amount_clipped;
+    !
+    ! at any given vertical level.
+    !
+    ! When the expression above is substituted into the preceeding xm
+    ! time-tendency equation, the resulting equation for xm time-tendency is:
+    !
+    ! d(xm)/dt = -w d(xm{t+1})/dz - d(w'x'{t+1}_unclipped)/dz
+    !               - d(w'x'{t+1}_amount_clipped)/dz + d(xm{t})/dt|_ls.
+    !
+    ! Thus, the resulting xm time-tendency equation is the same as the original
+    ! xm time-tendency equation, but with added adjuster term:
+    !
+    ! -d(w'x'{t+1}_amount_clipped)/dz.
+    !
+    ! Since the adjuster term needs to be applied after xm has already been
+    ! solved, it needs to be multiplied by the timestep length and added on to
+    ! xm{t+1}, such that:
+    !
+    ! xm{t+1}_after_adjustment =
+    !    xm{t+1}_before_adjustment + ( -d(w'x'{t+1}_amount_clipped)/dz ) * dt.
+    !
+    ! The adjuster term is discretized as follows:
+    !
+    ! The values of w'x' are located on the momentum levels.  Thus, the values
+    ! of w'x'_amount_clipped are also located on the momentum levels.  The
+    ! values of xm are located on the thermodynamic levels.  The derivatives
+    ! (d/dz) of w'x'_amount_clipped are taken over the intermediate
+    ! thermodynamic levels, where they are applied to xm.
+    !
+    ! =======wpxp_amount_clipped=============================== m(k+1)
+    !
+    ! -----------------------------d(wpxp_amount_clipped)/dz--- t(k)
+    !
+    ! =======wpxp_amount_clipped=============================== m(k)
+    !
+    ! The vertical indices m(k+1), t(k), and m(k) correspond with altitudes
+    ! zm(k+1), zt(k), and zm(k), respectively.  The letter "t" is used for
+    ! thermodynamic levels and the letter "m" is used for momentum levels.
+    !
+    ! invrs_dzt(k) = 1 / ( zm(k+1) - zm(k) )
+
+    ! Note:  The results of this xm adjustment are highly dependent on the
+    !        numerical stability and the smoothness of the w'^2 and x'^2 fields.
+    !        An unstable "sawtooth" profile for w'^2 and/or x'^2 causes an
+    !        unstable "sawtooth" profile for the upper and lower limits on w'x'.
+    !        In turn, this causes an unstable "sawtooth" profile for
+    !        w'x'_amount_clipped.  Taking the derivative of that such a "noisy"
+    !        field and applying the results to xm causes the xm field to become
+    !        more "noisy" and unstable.
+
+    ! References:
+    !-----------------------------------------------------------------------
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    use constants_clubb, only: &
+        eps  ! Constant(s)
+
+    implicit none
+
+    !---------------------------- Input Variables ----------------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    integer, intent(in) :: &
+      solve_type    ! Variable that is being solved for.
+
+    real( kind = core_rknd ), intent(in) :: &
+      dt            ! Model timestep                            [s]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      wpxp_chnge    ! Amount of change in w'x' due to clipping  [m/s {xm units}]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      invrs_dzt     ! Inverse of grid spacing                   [1/m]
+
+    type(stats_type), intent(inout) :: &
+      stats
+
+    !---------------------------- Input/Output Variable ----------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(inout) :: &
+      xm            ! xm (thermodynamic levels)                 [{xm units}]
+
+    !---------------------------- Local Variables ----------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzt) :: &
+      xm_tndcy_wpxp_cl ! d(xm)/dt due to clipping of w'x'       [{xm units}/s]
+
+    integer :: i, k    ! Array index
+
+    character(len=32) :: name_xm_tacl
+
+    logical, dimension(ngrdcol) :: &
+      l_clipping_needed
+
+    logical :: &
+      l_any_clipping_needed
+
+    !---------------------------- Begin Code ----------------------------
+
+    !$acc enter data create( xm_tndcy_wpxp_cl, l_clipping_needed, l_any_clipping_needed )
+
+    l_any_clipping_needed = .false.
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzm
+      do i = 1, ngrdcol
+        if ( abs( wpxp_chnge(i,k) )  > eps ) then
+          l_clipping_needed(i) = .true.
+          l_any_clipping_needed = .true.
+        end if
+      end do
+    end do
+    !$acc end parallel loop
+
+    !$acc update host( l_any_clipping_needed )
+
+    if ( .not. l_any_clipping_needed ) then
+      return
+    end if
+
+    select case ( solve_type )
+    case ( xm_wpxp_rtm )
+      name_xm_tacl = "rtm_tacl"
+    case ( xm_wpxp_thlm )
+      name_xm_tacl = "thlm_tacl"
+    case default
+      name_xm_tacl = ""
+    end select
+
+    ! Adjusting xm based on clipping for w'x'.
+    ! Loop over all thermodynamic levels between the second-lowest and the
+    ! highest.
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzt
+      do i = 1, ngrdcol
+        if ( l_clipping_needed(i) ) then
+          xm_tndcy_wpxp_cl(i,k) = - invrs_dzt(i,k) * ( wpxp_chnge(i,k+1) - wpxp_chnge(i,k) )
+          xm(i,k) = xm(i,k) + xm_tndcy_wpxp_cl(i,k) * dt
+        end if
+      end do
+    end do
+    !$acc end parallel loop
+
+    if ( stats%l_sample ) then
+      !$acc update host( xm_tndcy_wpxp_cl )
+      ! The adjustment to xm due to turbulent advection term clipping
+      ! (xm term tacl) is completely explicit; call stat_update_var.
+      ! (xm term tacl) is completely explicit.
+      call stats_update( name_xm_tacl, xm_tndcy_wpxp_cl, stats )
+    end if
+
+    !$acc exit data delete( xm_tndcy_wpxp_cl, l_clipping_needed, l_any_clipping_needed )
+
+    return
+
+  end subroutine xm_correction_wpxp_cl
+
+
+  !=============================================================================
+  subroutine damp_coefficient( nzm, ngrdcol, gr, coefficient, Cx_Skw_fnc, &
+                               max_coeff_value, altitude_threshold, &
+                               threshold, Lscale_zm, &
+                               damped_value )
+
+    ! Description:
+    ! Damps a given coefficient linearly based on the value of Lscale.
+    ! For additional information see CLUBB ticket #431.
+
+    use grid_class, only: &
+        grid ! Type
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    implicit none
+
+    integer, intent(in) :: &
+      nzm, &
+      ngrdcol
+
+    type (grid), intent(in) :: gr
+
+    ! Input variables
+    real( kind = core_rknd ), dimension(ngrdcol), intent(in) :: &
+      coefficient,        & ! The coefficient to be damped
+      max_coeff_value,    & ! Maximum value the damped coefficient should have
+      altitude_threshold, & ! Minimum altitude where damping should occur
+      threshold             ! Value of Lscale below which the damping should occur
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      Lscale_zm,        &   ! Current value of Lscale (interp to momentum levels)
+      Cx_Skw_fnc            ! Initial skewness function before damping
+
+    ! Return Variable
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: damped_value
+
+    ! Local Variables
+    integer :: i, k
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 1, nzm
+      do i = 1, ngrdcol
+
+        if ( Lscale_zm(i,k) < threshold(i) .and. gr%zm(i,k) > altitude_threshold(i) ) then
+          damped_value(i,k) = max_coeff_value(i) &
+                              + ( ( coefficient(i) - max_coeff_value(i) ) / threshold(i) ) &
+                                * Lscale_zm(i,k)
+        else
+          damped_value(i,k) = Cx_Skw_fnc(i,k)
+        end if
+
+      end do
+    end do
+    !$acc end parallel loop
+
+    return
+
+  end subroutine damp_coefficient
+  !-----------------------------------------------------------------------
+
+  !=====================================================================================
+  subroutine diagnose_upxp( nzm, nzt, ngrdcol, gr, ypwp, xm, wpxp, ym, &
+                            C6x_Skw_fnc, tau_C6_zm, C7_Skw_fnc, &
+                            ypxp )
+
+    ! Description:
+    !   Diagnose turbulent horizontal flux of a conserved scalar.
+    !
+    ! References:
+    !   Eqn. 7 of Andre et al. (1978)
+    !   Eqn. 4 of Bougeault et al. (1981)
+    !   github issue #841
+    !
+    !-------------------------------------------------------------------------------------
+
+    use clubb_precision, only: &
+        core_rknd ! Variable(s)
+
+    use constants_clubb, only: & ! Constants(s)
+        one     ! 1.0_core_rknd
+
+    use grid_class, only:  &
+        grid, & ! Type
+        ddzt  ! Procedure
+
+    implicit none
+
+    !------------------------------ Input Variables ------------------------------
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      ngrdcol
+
+    type (grid), intent(in) :: gr
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(in) :: &
+      ypwp,        & ! momentum flux component, either upwp or vpwp  [m^2/s^2]
+      wpxp,        & ! vertical scalar flux, either wpthlp or wprtp [varies]
+      C6x_Skw_fnc, & ! C_6 pressure parameter with effects of Sk_w incorporated (k)  [-]
+      tau_C6_zm,   & ! Time-scale tau on momentum levels applied to C6 term [s]
+      C7_Skw_fnc     ! C_7 pressure parameter with effects of Sk_w incorporated (k)  [-]
+
+    real( kind = core_rknd ), dimension(ngrdcol,nzt), intent(in) :: &
+      xm,          & ! grid-mean conserved thermodynamic variable, either thlm or rtm [varies]
+      ym             ! grid-mean velocity component, either um or vm [m/s]
+
+    !------------------------------ Return Variables ------------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzm), intent(out) :: &
+      ypxp        ! horizontal flux of a conserved scalar, either upthlp, uprtp, vpthlp, or vprtp
+
+    !------------------------------ Local Variables ------------------------------
+    real( kind = core_rknd ), dimension(ngrdcol,nzm) :: &
+      ddzt_xm, &
+      ddzt_ym
+
+    integer :: i, k
+
+    !----------------------------- Begin Code ------------------------------
+
+    !$acc enter data create( ddzt_xm, ddzt_ym )
+
+    ddzt_xm = ddzt( nzm, nzt, ngrdcol, gr, xm )
+    ddzt_ym = ddzt( nzm, nzt, ngrdcol, gr, ym )
+
+    !$acc parallel loop gang vector collapse(2) default(present)
+    do k = 2, nzm-1
+      do i = 1, ngrdcol
+        ypxp(i,k) = ( tau_C6_zm(i,k) / C6x_Skw_fnc(i,k) ) &
+                    * ( - ypwp(i,k) * ddzt_xm(i,k) - (one - C7_Skw_fnc(i,k) ) &
+                      * ( wpxp(i,k) * ddzt_ym(i,k) ) )
+      end do
+    end do
+    !$acc end parallel loop
+
+    ! The value of ypxp is irrelevant to the calculations at the upper and
+    ! lower boundaries
+    !$acc parallel loop gang vector default(present)
+    do i = 1, ngrdcol
+      ypxp(i,gr%k_lb_zm) = 0.0_core_rknd
+      ypxp(i,gr%k_ub_zm) = 0.0_core_rknd
+    end do
+    !$acc end parallel loop
+
+    !$acc exit data delete( ddzt_xm, ddzt_ym )
+
+    return
+
+  end subroutine diagnose_upxp
+
+  !=============================================================================
+  subroutine error_prints_xm_wpxp( nzm, nzt, sclr_dim, zm, zt, &
+                                   dt, sigma_sqd_w, wm_zm, wm_zt, &
+                                   wp2, &
+                                   Lscale_zm, wp3_on_wp2, &
+                                   wp3_on_wp2_zt, &
+                                   Kh_zt, Kh_zm, invrs_tau_C6_zm, &
+                                   Skw_zm, &
+                                   wp2rtp, rtpthvp, rtm_forcing, &
+                                   wprtp_forcing, rtm_ref, wp2thlp, &
+                                   thlpthvp, thlm_forcing, &
+                                   wpthlp_forcing, thlm_ref, &
+                                   rho_ds_zm, &
+                                   rho_ds_zt, invrs_rho_ds_zm, &
+                                   invrs_rho_ds_zt, thv_ds_zm, rtp2, &
+                                   thlp2, w_1_zm, w_2_zm, &
+                                   varnce_w_1_zm, varnce_w_2_zm, &
+                                   mixt_frac_zm, l_implemented, em, &
+                                   wp2sclrp, sclrpthvp, &
+                                   sclrm_forcing, &
+                                   sclrp2, Cx_fnc_Richardson, &
+                                   pdf_implicit_coefs_terms, &
+                                   um_forcing, vm_forcing, &
+                                   ug, vg, &
+                                   wpthvp, fcor, um_ref, &
+                                   vm_ref, up2, &
+                                   vp2, uprcp, vprcp, &
+                                   rc_coef_zm, rtm, &
+                                   wprtp, thlm, wpthlp, &
+                                   sclrm, wpsclrp, &
+                                   um, upwp, vm, &
+                                   vpwp, rtm_old, &
+                                   wprtp_old, thlm_old, &
+                                   wpthlp_old, &
+                                   sclrm_old, wpsclrp_old, &
+                                   um_old, &
+                                   upwp_old, vm_old, vpwp_old, &
+                                   l_predict_upwp_vpwp, l_lmm_stepping )
+
+    ! Description:
+    ! Prints values of model fields when fatal errors (LU decomp.) occur.
+    ! All field that are passed into and out of subroutine advance_xm_wpxp are
+    ! printed.  If additional fields are added to the call to subroutine
+    ! advance_xm_wpxp, they should also be added here.
+
+    use constants_clubb, only: &
+        fstderr    ! Variable(s)
+
+    use pdf_parameter_module, only: &
+        implicit_coefs_terms    ! Variable Type(s)
+
+    use clubb_precision, only: &
+        core_rknd    ! Variable(s)
+
+    implicit none
+
+    ! Input Variables
+    integer, intent(in) :: &
+      nzm, &
+      nzt, &
+      sclr_dim
+
+    real( kind = core_rknd ), intent(in) ::  &
+      dt                 ! Timestep                                 [s]
+
+    real( kind = core_rknd ), intent(in), dimension(nzt) :: &
+      zt,              & ! Thermo grid
+      wm_zt,           & ! w wind component on thermodynamic levels [m/s]
+      wp3_on_wp2_zt,   & ! Smoothed wp3 / wp2 on thermo. levels     [m/s]
+      Kh_zt,           & ! Eddy diffusivity on thermodynamic levels [m^2/s]
+      wp2rtp,          & ! <w'^2 r_t'> (thermodynamic levels)    [m^2/s^2 kg/kg]
+      rtm_forcing,     & ! r_t forcing (thermodynamic levels)       [(kg/kg)/s]
+      rtm_ref,         & ! rtm for nudging                          [kg/kg]
+      wp2thlp,         & ! <w'^2 th_l'> (thermodynamic levels)      [m^2/s^2 K]
+      thlm_forcing,    & ! th_l forcing (thermodynamic levels)      [K/s]
+      thlm_ref,        & ! thlm for nudging                         [K]
+      rho_ds_zt,       & ! Dry, static density on thermo. levels    [kg/m^3]
+      invrs_rho_ds_zt    ! Inv. dry, static density @ thermo. levs. [m^3/kg]
+
+    real( kind = core_rknd ), intent(in), dimension(nzm) :: &
+      zm,              & ! Momentum grid
+      sigma_sqd_w,     & ! sigma_sqd_w on momentum levels           [-]
+      wm_zm,           & ! w wind component on momentum levels      [m/s]
+      wp2,             & ! w'^2 (momentum levels)                   [m^2/s^2]
+      Lscale_zm,       & ! Turbulent mixing length interp to m levs [m]
+      em,              & ! Turbulent Kinetic Energy (TKE)           [m^2/s^2]
+      wp3_on_wp2,      & ! Smoothed wp3 / wp2 on momentum levels    [m/s]
+      Kh_zm,           & ! Eddy diffusivity on momentum levels
+      invrs_tau_C6_zm, & ! Inverse time-scale tau on momentum levels applied to C6 term [1/s]
+      Skw_zm,          & ! Skewness of w on momentum levels         [-]
+      rtpthvp,         & ! r_t'th_v' (momentum levels)              [(kg/kg) K]
+      wprtp_forcing,   & ! <w'r_t'> forcing (momentum levels)       [(kg/kg)/s^2]
+      thlpthvp,        & ! th_l'th_v' (momentum levels)             [K^2]
+      wpthlp_forcing,  & ! <w'th_l'> forcing (momentum levels)      [K/s^2]
+      rho_ds_zm,       & ! Dry, static density on momentum levels   [kg/m^3]
+      invrs_rho_ds_zm, & ! Inv. dry, static density @ moment. levs. [m^3/kg]
+      thv_ds_zm,       & ! Dry, base-state theta_v on moment. levs. [K]
+      ! Added for clipping by Vince Larson 29 Sep 2007
+      rtp2,            & ! r_t'^2 (momentum levels)                 [(kg/kg)^2]
+      thlp2,           & ! th_l'^2 (momentum levels)                [K^2]
+      ! End of Vince Larson's addition.
+      w_1_zm,          & ! Mean w (1st PDF component)              [m/s]
+      w_2_zm,          & ! Mean w (2nd PDF component)              [m/s]
+      varnce_w_1_zm,   & ! Variance of w (1st PDF component)       [m^2/s^2]
+      varnce_w_2_zm,   & ! Variance of w (2nd PDF component)       [m^2/s^2]
+      mixt_frac_zm       ! Weight of 1st PDF component (Sk_w dependent) [-]
+
+    logical, intent(in) ::  &
+      l_implemented      ! True if CLUBB is being implemented and run in a host model
+
+    ! Additional variables for passive scalars
+    real( kind = core_rknd ), intent(in), dimension(nzt,sclr_dim) :: &
+      wp2sclrp,      & ! <w'^2 sclr'> (thermodynamic levels)   [Units vary]
+      sclrm_forcing    ! sclrm forcing (thermodynamic levels)  [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(nzm,sclr_dim) :: &
+      sclrpthvp,     & ! <sclr' th_v'> (momentum levels)       [Units vary]
+      sclrp2           ! For clipping Vince Larson             [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(nzm) ::  &
+      Cx_fnc_Richardson  ! Cx_fnc computed from Richardson_num       [-]
+
+    type(implicit_coefs_terms), intent(in) :: &
+      pdf_implicit_coefs_terms    ! Implicit coefs / explicit terms [units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), dimension(nzt), intent(in) :: &
+      um_forcing, & ! <u> forcing term (thermodynamic levels)      [m/s^2]
+      vm_forcing, & ! <v> forcing term (thermodynamic levels)      [m/s^2]
+      ug,         & ! <u> geostrophic wind (thermodynamic levels)  [m/s]
+      vg            ! <v> geostrophic wind (thermodynamic levels)  [m/s]
+
+    real( kind = core_rknd ), dimension(nzm), intent(in) :: &
+      wpthvp        ! <w'thv'> (momentum levels)                   [m/s K]
+
+    real( kind = core_rknd ), dimension(nzm), intent(in) ::  &
+      uprcp,      & ! < u' r_c' >                                  [(m kg)/(s kg)]
+      vprcp,      & ! < v' r_c' >                                  [(m kg)/(s kg)]
+      rc_coef_zm    ! Coefficient on X'r_c' in X'th_v' equation    [K/(kg/kg)]
+
+    real( kind = core_rknd ), intent(in) ::  &
+      fcor          ! Coriolis parameter                           [s^-1]
+
+    real( kind = core_rknd ), dimension(nzt), intent(in) :: &
+      um_ref, & ! Reference u wind component for nudging       [m/s]
+      vm_ref    ! Reference v wind component for nudging       [m/s]
+
+    real( kind = core_rknd ), dimension(nzm), intent(in) :: &
+      up2,    & ! Variance of the u wind component             [m^2/s^2]
+      vp2       ! Variance of the v wind component             [m^2/s^2]
+
+    real( kind = core_rknd ), intent(in), dimension(nzt) ::  &
+      rtm,       & ! r_t  (total water mixing ratio)           [kg/kg]
+      thlm         ! th_l (liquid water potential temperature) [K]
+
+    real( kind = core_rknd ), intent(in), dimension(nzm) ::  &
+      wprtp,     & ! w'r_t'                                    [(kg/kg) m/s]
+      wpthlp       ! w'th_l'                                   [K m/s]
+
+    real( kind = core_rknd ), intent(in), dimension(nzt,sclr_dim) ::  &
+      sclrm          !                                     [Units vary]
+
+    real( kind = core_rknd ), intent(in), dimension(nzm,sclr_dim) ::  &
+      wpsclrp        !                                     [Units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), intent(in), dimension(nzt) ::  &
+      um,   & ! <u>:  mean west-east horiz. velocity (thermo. levs.)   [m/s]
+      vm      ! <v>:  mean south-north horiz. velocity (thermo. levs.) [m/s]
+
+    real( kind = core_rknd ), intent(in), dimension(nzm) ::  &
+      upwp, & ! <u'w'>:  momentum flux (momentum levels)               [m^2/s^2]
+      vpwp    ! <v'w'>:  momentum flux (momentum levels)               [m^2/s^2]
+
+    ! Saved values of predictive fields, prior to being advanced, for use in
+    ! print statements in case of fatal error.
+    real( kind = core_rknd ), dimension(nzt), intent(in) ::  &
+      rtm_old,    & ! Saved value of r_t        [kg/kg]
+      thlm_old      ! Saved value of th_l       [K]
+
+    real( kind = core_rknd ), dimension(nzm), intent(in) ::  &
+      wprtp_old,  & ! Saved value of w'r_t'     [(kg/kg) m/s]
+      wpthlp_old    ! Saved value of w'th_l'    [K m/s]
+
+    ! Input/Output Variables
+    real( kind = core_rknd ), dimension(nzt,sclr_dim), intent(in) ::  &
+      sclrm_old      ! Saved value of sclrm     [units vary]
+
+    real( kind = core_rknd ), dimension(nzm,sclr_dim), intent(in) ::  &
+      wpsclrp_old    ! Saved value of wpsclrp   [units vary]
+
+    ! Variables used to predict <u> and <u'w'>, as well as <v> and <v'w'>.
+    real( kind = core_rknd ), dimension(nzt), intent(in) ::  &
+      um_old,   & ! Saved value of <u>       [m/s]
+      vm_old      ! Saved value of <v>       [m/s]
+
+    real( kind = core_rknd ), dimension(nzm), intent(in) ::  &
+      upwp_old, & ! Saved value of <u'w'>    [m^2/s^2]
+      vpwp_old    ! Saved value of <v'w'>    [m^2/s^2]
+
+    logical, intent(in) :: &
+      l_predict_upwp_vpwp, & ! Flag to predict <u'w'> and <v'w'> along with <u>
+                             ! and <v> alongside the advancement of <rt>,
+                             ! <w'rt'>, <thl>, <wpthlp>, <sclr>, and <w'sclr'>
+                             ! in subroutine advance_xm_wpxp.  Otherwise, <u'w'>
+                             ! and <v'w'> are still approximated by eddy
+                             ! diffusivity when <u> and <v> are advanced in
+                             ! subroutine advance_windm_edsclrm.
+      l_lmm_stepping         ! Apply Linear Multistep Method (LMM) Stepping
+
+
+    write(fstderr,*) "Error in advance_xm_wpxp", new_line('c')
+
+    write(fstderr,*) "Intent(in)", new_line('c')
+
+    write(fstderr,*) "zt = ", zt, new_line('c')
+    write(fstderr,*) "zm = ", zm, new_line('c')
+    write(fstderr,*) "dt = ", dt, new_line('c')
+    write(fstderr,*) "sigma_sqd_w = ", sigma_sqd_w, new_line('c')
+    write(fstderr,*) "wm_zm = ", wm_zm, new_line('c')
+    write(fstderr,*) "wm_zt = ", wm_zt, new_line('c')
+    write(fstderr,*) "wp2 = ", wp2, new_line('c')
+    write(fstderr,*) "Lscale_zm = ", Lscale_zm, new_line('c')
+    write(fstderr,*) "wp3_on_wp2 = ", wp3_on_wp2, new_line('c')
+    write(fstderr,*) "wp3_on_wp2_zt = ", wp3_on_wp2_zt, new_line('c')
+    write(fstderr,*) "Kh_zt = ", Kh_zt, new_line('c')
+    write(fstderr,*) "Kh_zm = ", Kh_zm, new_line('c')
+    write(fstderr,*) "invrs_tau_C6_zm = ", invrs_tau_C6_zm, new_line('c')
+    write(fstderr,*) "Skw_zm = ", Skw_zm, new_line('c')
+    write(fstderr,*) "wp2rtp = ", wp2rtp, new_line('c')
+    write(fstderr,*) "rtpthvp = ", rtpthvp, new_line('c')
+    write(fstderr,*) "rtm_forcing = ", rtm_forcing, new_line('c')
+    write(fstderr,*) "wprtp_forcing = ", wprtp_forcing, new_line('c')
+    write(fstderr,*) "rtm_ref = ", rtm_ref, new_line('c')
+    write(fstderr,*) "wp2thlp = ", wp2thlp, new_line('c')
+    write(fstderr,*) "thlpthvp = ", thlpthvp, new_line('c')
+    write(fstderr,*) "thlm_forcing = ", thlm_forcing, new_line('c')
+    write(fstderr,*) "wpthlp_forcing = ", wpthlp_forcing, new_line('c')
+    write(fstderr,*) "thlm_ref = ", thlm_ref, new_line('c')
+    write(fstderr,*) "rho_ds_zm = ", rho_ds_zm, new_line('c')
+    write(fstderr,*) "rho_ds_zt = ", rho_ds_zt, new_line('c')
+    write(fstderr,*) "invrs_rho_ds_zm = ", invrs_rho_ds_zm, new_line('c')
+    write(fstderr,*) "invrs_rho_ds_zt = ", invrs_rho_ds_zt, new_line('c')
+    write(fstderr,*) "thv_ds_zm = ", thv_ds_zm, new_line('c')
+    write(fstderr,*) "rtp2 = ", rtp2, new_line('c')
+    write(fstderr,*) "thlp2 = ", thlp2, new_line('c')
+    write(fstderr,*) "w_1_zm = ", w_1_zm, new_line('c')
+    write(fstderr,*) "w_2_zm = ", w_2_zm, new_line('c')
+    write(fstderr,*) "varnce_w_1_zm = ", varnce_w_1_zm, new_line('c')
+    write(fstderr,*) "varnce_w_2_zm = ", varnce_w_2_zm, new_line('c')
+    write(fstderr,*) "mixt_frac_zm = ", mixt_frac_zm, new_line('c')
+    write(fstderr,*) "l_implemented = ", l_implemented, new_line('c')
+    write(fstderr,*) "em = ", em, new_line('c')
+    write(fstderr,*) "Cx_fnc_Richardson = ", Cx_fnc_Richardson, new_line('c')
+    write(fstderr,*) "pdf_implicit_coefs_terms%coef_wp2rtp_implicit = ", &
+                     pdf_implicit_coefs_terms%coef_wp2rtp_implicit, &
+                     new_line('c')
+    write(fstderr,*) "pdf_implicit_coefs_terms%term_wp2rtp_explicit = ", &
+                     pdf_implicit_coefs_terms%term_wp2rtp_explicit, &
+                     new_line('c')
+    write(fstderr,*) "pdf_implicit_coefs_terms%coef_wp2thlp_implicit = ", &
+                     pdf_implicit_coefs_terms%coef_wp2thlp_implicit, &
+                     new_line('c')
+    write(fstderr,*) "pdf_implicit_coefs_terms%term_wp2thlp_explicit = ", &
+                     pdf_implicit_coefs_terms%term_wp2thlp_explicit, &
+                     new_line('c')
+
+    if ( sclr_dim > 0 )  then
+       write(fstderr,*) "sclrp2 = ", sclrp2, new_line('c')
+       write(fstderr,*) "wp2sclrp = ", wp2sclrp, new_line('c')
+       write(fstderr,*) "sclrpthvp = ", sclrpthvp, new_line('c')
+       write(fstderr,*) "sclrm_forcing = ", sclrm_forcing, new_line('c')
+       write(fstderr,*) "pdf_implicit_coefs_terms%coef_wp2sclrp_implicit = ", &
+                        pdf_implicit_coefs_terms%coef_wp2sclrp_implicit, &
+                        new_line('c')
+       write(fstderr,*) "pdf_implicit_coefs_terms%term_wp2sclrp_explicit = ", &
+                        pdf_implicit_coefs_terms%term_wp2sclrp_explicit, &
+                        new_line('c')
+    endif
+
+    if ( l_predict_upwp_vpwp ) then
+       write(fstderr,*) "um_forcing = ", um_forcing, new_line('c')
+       write(fstderr,*) "vm_forcing = ", vm_forcing, new_line('c')
+       write(fstderr,*) "ug = ", ug, new_line('c')
+       write(fstderr,*) "vg = ", vg, new_line('c')
+       write(fstderr,*) "wpthvp = ", wpthvp, new_line('c')
+       write(fstderr,*) "fcor = ", fcor, new_line('c')
+       write(fstderr,*) "um_ref = ", um_ref, new_line('c')
+       write(fstderr,*) "vm_ref = ", vm_ref, new_line('c')
+       write(fstderr,*) "up2 = ", up2, new_line('c')
+       write(fstderr,*) "vp2 = ", vp2, new_line('c')
+       write(fstderr,*) "uprcp = ", uprcp, new_line('c')
+       write(fstderr,*) "vprcp = ", vprcp, new_line('c')
+       write(fstderr,*) "rc_coef_zm = ",  rc_coef_zm, new_line('c')
+       write(fstderr,*) "pdf_implicit_coefs_terms%coef_wp2up_implicit = ", &
+                        pdf_implicit_coefs_terms%coef_wp2up_implicit, &
+                        new_line('c')
+       write(fstderr,*) "pdf_implicit_coefs_terms%term_wp2up_explicit = ", &
+                        pdf_implicit_coefs_terms%term_wp2up_explicit, &
+                        new_line('c')
+       write(fstderr,*) "pdf_implicit_coefs_terms%coef_wp2vp_implicit = ", &
+                        pdf_implicit_coefs_terms%coef_wp2vp_implicit, &
+                        new_line('c')
+       write(fstderr,*) "pdf_implicit_coefs_terms%term_wp2vp_explicit = ", &
+                        pdf_implicit_coefs_terms%term_wp2vp_explicit, &
+                        new_line('c')
+    endif ! l_predict_upwp_vpwp
+
+    write(fstderr,*) "Intent(inout)", new_line('c')
+
+    if ( l_lmm_stepping ) &
+      write(fstderr,*) "rtm (pre-solve) = ", rtm_old, new_line('c')
+      write(fstderr,*) "rtm = ", rtm, new_line('c')
+    if ( l_lmm_stepping )  &
+      write(fstderr,*) "wprtp (pre-solve) = ", wprtp_old, new_line('c')
+      write(fstderr,*) "wprtp = ", wprtp, new_line('c')
+    if ( l_lmm_stepping ) &
+      write(fstderr,*) "thlm (pre-solve) = ", thlm_old, new_line('c')
+      write(fstderr,*) "thlm = ", thlm, new_line('c')
+    if ( l_lmm_stepping ) &
+      write(fstderr,*) "wpthlp (pre-solve) =", wpthlp_old, new_line('c')
+      write(fstderr,*) "wpthlp =", wpthlp, new_line('c')
+
+    if ( sclr_dim > 0 )  then
+      if ( l_lmm_stepping ) &
+        write(fstderr,*) "sclrm (pre-solve) = ", sclrm_old, new_line('c')
+        write(fstderr,*) "sclrm = ", sclrm, new_line('c')
+      if ( l_lmm_stepping ) &
+        write(fstderr,*) "wpsclrp (pre-solve) = ", wpsclrp_old, new_line('c')
+        write(fstderr,*) "wpsclrp = ", wpsclrp, new_line('c')
+    endif
+
+    if ( l_predict_upwp_vpwp ) then
+      if ( l_lmm_stepping ) &
+        write(fstderr,*) "um (pre-solve) = ", um_old, new_line('c')
+        write(fstderr,*) "um = ", um, new_line('c')
+      if ( l_lmm_stepping ) &
+        write(fstderr,*) "upwp (pre-solve) = ",  upwp_old, new_line('c')
+        write(fstderr,*) "upwp = ",  upwp, new_line('c')
+      if ( l_lmm_stepping ) &
+        write(fstderr,*) "vm (pre-solve) = ", vm_old, new_line('c')
+        write(fstderr,*) "vm = ", vm, new_line('c')
+      if ( l_lmm_stepping ) &
+        write(fstderr,*) "vpwp (pre-solve) = ",  vpwp_old, new_line('c')
+        write(fstderr,*) "vpwp = ",  vpwp, new_line('c')
+    end if ! l_predict_upwp_vpwp
+
+    return
+
+  end subroutine error_prints_xm_wpxp
+
+  !=============================================================================
+
+end module advance_xm_wpxp_module

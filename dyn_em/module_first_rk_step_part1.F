@@ -1300,6 +1300,14 @@ BENCH_START(pbl_driver_tim)
      &        ,spp_pbl=config_flags%spp_pbl                               &
      &        ,pattern_spp_pbl=grid%pattern_spp_pbl                       &
      &        ,restart=config_flags%restart,cycling=config_flags%cycling  &
+!CLUBB
+     &        ,wpthlp_sgs=grid%wpthlp_sgs,wprtp_sgs=grid%wprtp_sgs        &
+     &        ,wp2_sgs=grid%wp2_sgs,wp3_sgs=grid%wp3_sgs                  &
+     &        ,rtp2_sgs=grid%rtp2_sgs,thlp2_sgs=grid%thlp2_sgs            &
+     &        ,rtpthlp_sgs=grid%rtpthlp_sgs,upwp_sgs=grid%upwp_sgs        &
+     &        ,vpwp_sgs=grid%vpwp_sgs,up2_sgs=grid%up2_sgs                &
+     &        ,vp2_sgs=grid%vp2_sgs,rcm_CLUBB=grid%rcm_CLUBB              &
+     &        ,cf_CLUBB=grid%cf_CLUBB                                     &
 !EEPS for ARW
      &        ,pek=grid%pek_pbl,pep=grid%pep_pbl                          &
      &        ,PEK_ADV=scalar(ims,kms,jms,P_pek_adv)                      &!TKEadvection

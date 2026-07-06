@@ -67,6 +67,11 @@ CONTAINS
                  ,maxmf_dd,maxwidth_dd,maxtkeprod                  &
                  ,cldtop_cooling,ent_eff                           &
                  ,spp_pbl,pattern_spp_pbl                          &
+              ! CLUBB
+                 ,wpthlp_sgs,wprtp_sgs,wp2_sgs,wp3_sgs             &
+                 ,rtp2_sgs,thlp2_sgs,rtpthlp_sgs                   &
+                 ,upwp_sgs,vpwp_sgs,up2_sgs,vp2_sgs                &
+                 ,rcm_CLUBB,cf_CLUBB                                &
               ! EEPS
                  ,pek,pep,pek_adv,pep_adv                          &
                  ,restart,cycling                                  &
@@ -167,7 +172,7 @@ CONTAINS
 #if (EM_CORE==1)
    USE module_state_description, ONLY :                            &
                    YSUSCHEME,MRFSCHEME,GFSSCHEME,MYJPBLSCHEME,ACMPBLSCHEME,&
-                   QNSEPBLSCHEME,MYNNPBLSCHEME,BOULACSCHEME,         &
+                   QNSEPBLSCHEME,MYNNPBLSCHEME,CLUBBSCHEME,BOULACSCHEME, &
                    CAMUWPBLSCHEME,BEPSCHEME,BEP_BEMSCHEME,MYJSFCSCHEME, &
                    FITCHSCHEME,SHINHONGSCHEME,                       &
                    TEMFPBLSCHEME,GBMPBLSCHEME,EEPSSCHEME,KEPSSCHEME,                  &
@@ -212,6 +217,7 @@ CONTAINS
    USE module_bl_gbmpbl
 #if (EM_CORE==1)
    USE module_bl_mynnedmf_driver
+   USE module_bl_clubb, ONLY: CLUBB_bl_scheme
    USE module_bl_eeps
    USE module_bl_keps
    USE module_bl_fogdes
@@ -490,9 +496,10 @@ CONTAINS
     REAL,       DIMENSION( ims:ime, kms:kme, jms:jme ),           &
                INTENT(IN   ), OPTIONAL    ::              z_at_w, &
                                                    cldfra_old_mp, &
-                                                          cldfra, &
                                                       rthratenlw, &
                                                       wsedl3d
+    REAL,       DIMENSION( ims:ime, kms:kme, jms:jme ),           &
+               INTENT(INOUT), OPTIONAL    ::              cldfra
 
 !For EEPS PBL scheme
     REAL, OPTIONAL, DIMENSION( ims:ime, kms:kme, jms:jme ),            &
@@ -612,6 +619,14 @@ CONTAINS
    REAL, OPTIONAL, DIMENSION( ims:ime, kms:kme, jms:jme ), &
         & INTENT(INOUT) :: qke_adv
    LOGICAL, OPTIONAL, INTENT(IN) :: bl_mynn_tkeadvect
+
+!CLUBB
+   REAL, OPTIONAL, DIMENSION( ims:ime, kms:kme, jms:jme ),     &
+          INTENT(INOUT) ::        wpthlp_sgs,wprtp_sgs,wp2_sgs,&
+                                  wp3_sgs,rtp2_sgs,thlp2_sgs,  &
+                                  rtpthlp_sgs,upwp_sgs,        &
+                                  vpwp_sgs,up2_sgs,vp2_sgs,    &
+                                  rcm_CLUBB,cf_CLUBB
 
    REAL, DIMENSION( ims:ime , jms:jme ), OPTIONAL,              &
         &    INTENT(INOUT)::                               vdfg
@@ -1659,6 +1674,72 @@ CONTAINS
            ENDIF
 
 #if (EM_CORE==1)
+
+        CASE (CLUBBSCHEME)
+
+           IF ( PRESENT( qv_curr )  .AND. PRESENT( qc_curr )  .AND. &
+                PRESENT( rqvblten ) .AND. PRESENT( rqcblten ) .AND. &
+                PRESENT( w ) .AND. PRESENT( z_at_w ) .AND.          &
+                PRESENT( cldfra ) .AND.                             &
+                PRESENT( wpthlp_sgs ) .AND. PRESENT( wprtp_sgs ) .AND. &
+                PRESENT( wp2_sgs ) .AND. PRESENT( wp3_sgs ) .AND.     &
+                PRESENT( rtp2_sgs ) .AND. PRESENT( thlp2_sgs ) .AND.  &
+                PRESENT( rtpthlp_sgs ) .AND. PRESENT( upwp_sgs ) .AND. &
+                PRESENT( vpwp_sgs ) .AND. PRESENT( up2_sgs ) .AND.    &
+                PRESENT( vp2_sgs ) .AND. PRESENT( rcm_CLUBB ) .AND.   &
+                PRESENT( cf_CLUBB ) ) THEN
+
+              CALL wrf_debug(100,'in CLUBB PBL')
+
+              CALL CLUBB_bl_scheme(                                    &
+                   dtbl=dtbl,dx=dx,dy=dy,ht=ht,xland=xland,ust=ust,    &
+                   hfx=hfx,qfx=qfx,                                    &
+                   u_phy=u_phy,v_phy=v_phy,w=w,th_phy=th_phy,rho=rho,  &
+                   p_phy=p_phy,pi_phy=pi_phy,p8w=p8w,t_phy=t_phy,      &
+                   z=z,z_at_w=z_at_w,qv_curr=qv_curr,qc_curr=qc_curr,  &
+                   wpthlp_sgs=wpthlp_sgs,wprtp_sgs=wprtp_sgs,          &
+                   wp2_sgs=wp2_sgs,wp3_sgs=wp3_sgs,                    &
+                   rtp2_sgs=rtp2_sgs,thlp2_sgs=thlp2_sgs,              &
+                   rtpthlp_sgs=rtpthlp_sgs,upwp_sgs=upwp_sgs,          &
+                   vpwp_sgs=vpwp_sgs,up2_sgs=up2_sgs,                  &
+                   vp2_sgs=vp2_sgs,rcm_CLUBB=rcm_CLUBB,                &
+                   cf_CLUBB=cf_CLUBB,cldfra=cldfra,                     &
+                   RUBLTEN=rublten,RVBLTEN=rvblten,RTHBLTEN=rthblten,  &
+                   RQVBLTEN=rqvblten,RQCBLTEN=rqcblten,                &
+                   pblh=pblh,                                          &
+                   IDS=ids,IDE=ide,JDS=jds,JDE=jde,KDS=kds,KDE=kde,    &
+                   IMS=ims,IME=ime,JMS=jms,JME=jme,KMS=kms,KME=kme,    &
+                   ITS=its,ITE=ite,JTS=jts,JTE=jte,KTS=kts,KTE=kte     )
+           ELSE
+               WRITE ( message , FMT = '(A,20(L1,1X))' )            &
+                 'present: '//                                      &
+                 'qv_curr, qc_curr, rqvblten, rqcblten, w, z_at_w, cldfra, '// &
+                 'wpthlp_sgs, wprtp_sgs, wp2_sgs, wp3_sgs, '//     &
+                 'rtp2_sgs, thlp2_sgs, rtpthlp_sgs, upwp_sgs, '//  &
+                 'vpwp_sgs, up2_sgs, vp2_sgs, rcm_CLUBB, cf_CLUBB = ', &
+                  PRESENT( qv_curr ) ,                              &
+                  PRESENT( qc_curr ) ,                              &
+                  PRESENT( rqvblten ) ,                             &
+                  PRESENT( rqcblten ) ,                             &
+                  PRESENT( w ) ,                                    &
+                  PRESENT( z_at_w ) ,                               &
+                  PRESENT( cldfra ) ,                               &
+                  PRESENT( wpthlp_sgs ) ,                           &
+                  PRESENT( wprtp_sgs ) ,                            &
+                  PRESENT( wp2_sgs ) ,                              &
+                  PRESENT( wp3_sgs ) ,                              &
+                  PRESENT( rtp2_sgs ) ,                             &
+                  PRESENT( thlp2_sgs ) ,                            &
+                  PRESENT( rtpthlp_sgs ) ,                          &
+                  PRESENT( upwp_sgs ) ,                             &
+                  PRESENT( vpwp_sgs ) ,                             &
+                  PRESENT( up2_sgs ) ,                              &
+                  PRESENT( vp2_sgs ) ,                              &
+                  PRESENT( rcm_CLUBB ) ,                            &
+                  PRESENT( cf_CLUBB )
+               CALL wrf_debug(0,message)
+               CALL wrf_error_fatal('Lack arguments to call CLUBB pbl')
+           ENDIF
 
         CASE (MYNNPBLSCHEME)
 
